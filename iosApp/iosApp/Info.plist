@@ -4,5 +4,13 @@
 <dict>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>포즈를 인식하고 사진을 찍으려고 전면 카메라를 사용해요. 영상은 기기 밖으로 보내지 않아요.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>부스(ESP32)와 블루투스로 연결해 인식 결과와 출력할 흑백 사진을 보내요.</string>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 </dict>
 </plist>
