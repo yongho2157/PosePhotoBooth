@@ -398,7 +398,7 @@ class BoothViewModel(
             seq = (seq + 1) and 0xFF
             val comparable = packet.copy(seq = 0)
             if (s.logAllResults || comparable != lastLoggedResult) {
-                log(LogEventType.RESULT, packet = packet)
+                log(LogEventType.RESULT, packet = packet, extra = judgement.detail)
                 lastLoggedResult = comparable
             }
         }

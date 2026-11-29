@@ -97,22 +97,19 @@ final class CameraService: NSObject, VisionEngine, IosPhotoCapturer, IosPhotoDec
 
     /// 가로 화면 방향이 바뀌면 프리뷰, 분석 프레임, 사진의 회전 각도를 맞춘다.
     private func setUpRotation(_ camera: AVCaptureDevice) {
+        // Mac에서 iPad 앱으로 돌 때는 RotationCoordinator 값(0도)대로면 영상이 뒤집혀 나온다. 180도로 고정한다.
+        if ProcessInfo.processInfo.isiOSAppOnMac {
+            applyRotation(preview: Self.macRotationAngle, capture: Self.macRotationAngle)
+            return
+        }
         let coordinator = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: previewView.previewLayer)
         rotationCoordinator = coordinator
         let apply: () -> Void = { [weak self] in
             guard let self, let c = self.rotationCoordinator else { return }
-            let previewAngle = c.videoRotationAngleForHorizonLevelPreview
-            let captureAngle = c.videoRotationAngleForHorizonLevelCapture
-            if let pc = self.previewView.previewLayer.connection, pc.isVideoRotationAngleSupported(previewAngle) {
-                pc.videoRotationAngle = previewAngle
-            }
-            self.sessionQueue.async {
-                for connection in [self.videoOutput.connection(with: .video), self.photoOutput.connection(with: .video)] {
-                    if let connection, connection.isVideoRotationAngleSupported(captureAngle) {
-                        connection.videoRotationAngle = captureAngle
-                    }
-                }
-            }
+            self.applyRotation(
+                preview: c.videoRotationAngleForHorizonLevelPreview,
+                capture: c.videoRotationAngleForHorizonLevelCapture
+            )
         }
         rotationObservations = [
             coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.new]) { _, _ in
@@ -123,6 +120,21 @@ final class CameraService: NSObject, VisionEngine, IosPhotoCapturer, IosPhotoDec
             },
         ]
         apply()
+    }
+
+    private static let macRotationAngle: CGFloat = 180
+
+    private func applyRotation(preview previewAngle: CGFloat, capture captureAngle: CGFloat) {
+        if let pc = previewView.previewLayer.connection, pc.isVideoRotationAngleSupported(previewAngle) {
+            pc.videoRotationAngle = previewAngle
+        }
+        sessionQueue.async {
+            for connection in [self.videoOutput.connection(with: .video), self.photoOutput.connection(with: .video)] {
+                if let connection, connection.isVideoRotationAngleSupported(captureAngle) {
+                    connection.videoRotationAngle = captureAngle
+                }
+            }
+        }
     }
 
     // MARK: - MediaPipe

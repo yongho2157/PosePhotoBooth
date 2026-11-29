@@ -17,7 +17,7 @@ object VisionModes {
     }
 
     fun forMission(mission: Mission?): Set<VisionMode> = when (mission) {
-        Mission.MANSE, Mission.HEART, null -> setOf(VisionMode.POSE)
+        Mission.MANSE, null -> setOf(VisionMode.POSE)
         Mission.VICTORY -> setOf(VisionMode.GESTURE)
         Mission.SMILE -> setOf(VisionMode.FACE)
     }

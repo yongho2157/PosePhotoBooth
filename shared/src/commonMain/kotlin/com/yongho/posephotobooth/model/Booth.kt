@@ -18,10 +18,12 @@ enum class BoothState(val id: Int) {
     }
 }
 
-/** 포즈 미션. id는 BLE MISSION 명령과 RESULT의 missionId 값과 같다. */
+/**
+ * 포즈 미션. id는 BLE MISSION 명령과 RESULT의 missionId 값과 같다.
+ * 2번(머리 위 하트)은 인식이 불안정해서 뺐다. ESP32와 맞춘 번호를 유지하려고 2는 비워 둔다.
+ */
 enum class Mission(val id: Int, val title: String, val hint: String) {
     MANSE(1, "만세!", "두 팔을 머리 위로 쭉 뻗어 주세요"),
-    HEART(2, "머리 위 하트", "두 손을 머리 위로 모아 하트를 만들어 주세요"),
     VICTORY(3, "브이", "손가락으로 브이를 해 주세요"),
     SMILE(4, "활짝 웃기", "활짝 웃어 주세요"),
     ;
@@ -49,8 +51,11 @@ enum class Guide(val code: Int, val message: String) {
     }
 }
 
-/** 미션 판정 결과. evaluated가 false면 관절이 안 보여서 판정하지 못한 것이다. */
-data class Judgement(val match: Boolean, val score: Int, val evaluated: Boolean) {
+/**
+ * 미션 판정 결과. evaluated가 false면 관절이 안 보여서 판정하지 못한 것이다.
+ * detail은 조건별 통과 여부와 측정값이다(디버그 오버레이와 로그에서 문턱값을 맞출 때 본다).
+ */
+data class Judgement(val match: Boolean, val score: Int, val evaluated: Boolean, val detail: String = "") {
     companion object {
         val NOT_EVALUATED = Judgement(match = false, score = 0, evaluated = false)
     }

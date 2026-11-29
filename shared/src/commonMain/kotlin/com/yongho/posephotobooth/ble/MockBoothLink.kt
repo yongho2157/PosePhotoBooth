@@ -195,7 +195,7 @@ class MockBoothLink(
 
     private fun pickMission(): Mission {
         Mission.fromId(config.missionMode)?.let { return it }
-        val candidates = listOf(Mission.MANSE, Mission.HEART, Mission.VICTORY)
+        val candidates = listOf(Mission.MANSE, Mission.VICTORY)
         return candidates[random.nextInt(candidates.size)]
     }
 

@@ -11,8 +11,6 @@ data class Thresholds(
     val minGestureScore: Float = 0.6f,
     /** 웃음 확률 문턱값(2단계). */
     val minSmile: Float = 0.8f,
-    /** 머리 위 하트: 두 손목 사이 거리 < 어깨너비 × 이 값. */
-    val heartWristRatio: Float = 0.5f,
     /** 어깨너비가 이보다 크면 "한 걸음 뒤로". */
     val guideTooClose: Float = 0.30f,
     /** 어깨너비가 이보다 작으면 "한 걸음 앞으로". */

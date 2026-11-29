@@ -54,33 +54,8 @@ class MissionJudgeTest {
 
     @Test
     fun noPersonIsNotEvaluated() {
-        val j = MissionJudge.judge(Mission.HEART, frame())
+        val j = MissionJudge.judge(Mission.MANSE, frame())
         assertFalse(j.evaluated)
-    }
-
-    @Test
-    fun heartMatches() {
-        val j = MissionJudge.judge(Mission.HEART, frame(TestPoses.heart()))
-        assertTrue(j.match, "score=${j.score}")
-    }
-
-    @Test
-    fun manseIsNotHeartBecauseWristsAreApart() {
-        val j = MissionJudge.judge(Mission.HEART, frame(TestPoses.manse()))
-        assertFalse(j.match)
-    }
-
-    @Test
-    fun heartWithElbowsInsideFails() {
-        val p = TestPoses.person(
-            joints = mapOf(
-                PoseIndex.LEFT_ELBOW to (0.55f to 0.30f),
-                PoseIndex.RIGHT_ELBOW to (0.45f to 0.30f),
-                PoseIndex.LEFT_WRIST to (0.51f to 0.12f),
-                PoseIndex.RIGHT_WRIST to (0.49f to 0.12f),
-            ),
-        )
-        assertFalse(MissionJudge.judge(Mission.HEART, frame(p)).match)
     }
 
     @Test
@@ -113,6 +88,13 @@ class MissionJudgeTest {
         assertSame(big, f.primaryPerson())
         // 판정도 크게 보이는 사람(팔을 내린 사람) 기준이다.
         assertFalse(MissionJudge.judge(Mission.MANSE, f).match)
+    }
+
+    @Test
+    fun heartMissionIsRemoved() {
+        // 2번은 비워 둔 번호다. ESP32가 보내도 미션으로 받지 않는다.
+        assertEquals(null, Mission.fromId(2))
+        assertEquals(listOf(1, 3, 4), Mission.entries.map { it.id })
     }
 
     @Test

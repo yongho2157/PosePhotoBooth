@@ -115,7 +115,6 @@ fun SettingsPanel(
             SliderRow("관절 visibility 최소", t.minVisibility, 0f..1f) { v -> update { it.copy(thresholds = it.thresholds.copy(minVisibility = v)) } }
             SliderRow("손동작 점수 최소", t.minGestureScore, 0f..1f) { v -> update { it.copy(thresholds = it.thresholds.copy(minGestureScore = v)) } }
             SliderRow("웃음 확률 최소 (2단계)", t.minSmile, 0f..1f) { v -> update { it.copy(thresholds = it.thresholds.copy(minSmile = v)) } }
-            SliderRow("하트: 손목 거리 / 어깨너비", t.heartWristRatio, 0.1f..1.5f) { v -> update { it.copy(thresholds = it.thresholds.copy(heartWristRatio = v)) } }
             SliderRow("안내: 너무 가까움 (어깨너비 >)", t.guideTooClose, 0.1f..0.6f) { v -> update { it.copy(thresholds = it.thresholds.copy(guideTooClose = v)) } }
             SliderRow("안내: 너무 멂 (어깨너비 <)", t.guideTooFar, 0.05f..0.4f) { v -> update { it.copy(thresholds = it.thresholds.copy(guideTooFar = v)) } }
             SliderRow("안내: 왼쪽 경계", t.guideLeftEdge, 0.1f..0.5f) { v -> update { it.copy(thresholds = it.thresholds.copy(guideLeftEdge = v)) } }

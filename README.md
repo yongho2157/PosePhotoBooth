@@ -103,7 +103,7 @@ MediaPipe iOS 메모:
 
 `MockBoothLink`가 ESP32 상태 머신을 흉내 냅니다. 첫 실행 기본값이 Mock 모드입니다.
 
-- 3초 뒤 사람이 온 것으로 보고 GUIDE → 설 자리 OK가 유지되면 MISSION(만세/하트/브이 중 무작위) → 최근 N개 중 K개 성공이면 COUNTDOWN 3·2·1 → CAPTURE → REVIEW에서 엄지 업이면 SEND_PHOTO(실제로 프레임을 만들고 CRC를 확인) → PRINT_DONE → 5초 뒤 IDLE.
+- 3초 뒤 사람이 온 것으로 보고 GUIDE → 설 자리 OK가 유지되면 MISSION(만세/브이 중 무작위) → 최근 N개 중 K개 성공이면 COUNTDOWN 3·2·1 → CAPTURE → REVIEW에서 엄지 업이면 SEND_PHOTO(실제로 프레임을 만들고 CRC를 확인) → PRINT_DONE → 5초 뒤 IDLE.
 - REVIEW에서 손바닥이면 새 미션으로 돌아갑니다.
 - 1단계에는 웃음 인식이 없어 무작위 미션에서 "활짝 웃기"는 빠집니다(미션 고정으로는 고를 수 있음).
 - "Mock: 인식 없이 자동 성공"을 켜면 카메라 없이도 흐름이 끝까지 돕니다. "Mock 리모컨 RESET"은 리모컨 초기화 버튼을 흉내 냅니다.

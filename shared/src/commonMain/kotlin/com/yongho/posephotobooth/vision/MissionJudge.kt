@@ -11,7 +11,6 @@ import com.yongho.posephotobooth.model.Thresholds
 import com.yongho.posephotobooth.model.VisionFrame
 import kotlin.math.abs
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 /** 판정은 가장 크게 보이는 사람(어깨너비가 가장 큰 사람)을 기준으로 한다. */
 fun VisionFrame.primaryPerson(): Person? =
@@ -21,7 +20,6 @@ object MissionJudge {
 
     fun judge(mission: Mission, frame: VisionFrame, t: Thresholds = Thresholds()): Judgement = when (mission) {
         Mission.MANSE -> frame.primaryPerson()?.let { judgeManse(it, t) } ?: Judgement.NOT_EVALUATED
-        Mission.HEART -> frame.primaryPerson()?.let { judgeHeart(it, frame, t) } ?: Judgement.NOT_EVALUATED
         Mission.VICTORY -> judgeGesture(frame, Gesture.VICTORY, t)
         Mission.SMILE -> judgeSmile(frame, t)
     }
@@ -48,36 +46,10 @@ object MissionJudge {
         val lm = p.landmarks
         if (!visible(lm, t, NOSE, LS, RS, LE, RE, LW, RW)) return Judgement.NOT_EVALUATED
         val checks = listOf(
-            lm[LW].y < lm[NOSE].y,
-            lm[RW].y < lm[NOSE].y,
-            lm[LE].y < lm[LS].y,
-            lm[RE].y < lm[RS].y,
-        )
-        return fromChecks(checks)
-    }
-
-    /**
-     * 머리 위 하트: 두 손목이 코보다 위, 두 손목 사이 거리 < 어깨너비 × 0.5, 두 팔꿈치가 어깨보다 바깥쪽.
-     * 거리는 영상 크기를 알면 픽셀 비율로 맞춰서 잰다(가로세로 비율이 달라 정규화 좌표끼리 바로 비교하면 틀어진다).
-     */
-    private fun judgeHeart(p: Person, frame: VisionFrame, t: Thresholds): Judgement {
-        val lm = p.landmarks
-        if (!visible(lm, t, NOSE, LS, RS, LE, RE, LW, RW)) return Judgement.NOT_EVALUATED
-        val aspect = if (frame.imageWidth > 0 && frame.imageHeight > 0) {
-            frame.imageHeight.toFloat() / frame.imageWidth
-        } else {
-            1f
-        }
-        val shoulderWidth = abs(lm[LS].x - lm[RS].x)
-        val dx = lm[LW].x - lm[RW].x
-        val dy = (lm[LW].y - lm[RW].y) * aspect
-        val wristDistance = sqrt(dx * dx + dy * dy)
-        val centerX = (lm[LS].x + lm[RS].x) / 2f
-        val checks = listOf(
-            lm[LW].y < lm[NOSE].y && lm[RW].y < lm[NOSE].y,
-            wristDistance < shoulderWidth * t.heartWristRatio,
-            abs(lm[LE].x - centerX) > abs(lm[LS].x - centerX),
-            abs(lm[RE].x - centerX) > abs(lm[RS].x - centerX),
+            "왼손목↑" to (lm[LW].y < lm[NOSE].y),
+            "오른손목↑" to (lm[RW].y < lm[NOSE].y),
+            "왼팔꿈치↑" to (lm[LE].y < lm[LS].y),
+            "오른팔꿈치↑" to (lm[RE].y < lm[RS].y),
         )
         return fromChecks(checks)
     }
@@ -93,10 +65,12 @@ object MissionJudge {
         return Judgement(match = smile >= t.minSmile, score = (smile * 100).roundToInt(), evaluated = true)
     }
 
-    private fun fromChecks(checks: List<Boolean>): Judgement {
-        val passed = checks.count { it }
-        return Judgement(match = passed == checks.size, score = passed * 100 / checks.size, evaluated = true)
+    private fun fromChecks(checks: List<Pair<String, Boolean>>): Judgement {
+        val passed = checks.count { it.second }
+        val detail = checks.joinToString(" ") { (name, ok) -> "${if (ok) "O" else "X"}$name" }
+        return Judgement(match = passed == checks.size, score = passed * 100 / checks.size, evaluated = true, detail = detail)
     }
+
 
     private fun visible(lm: List<Landmark>, t: Thresholds, vararg indices: Int): Boolean =
         indices.all { lm[it].visibility >= t.minVisibility }

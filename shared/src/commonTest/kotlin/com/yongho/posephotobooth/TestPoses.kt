@@ -49,17 +49,6 @@ object TestPoses {
         ),
     )
 
-    /** 머리 위 하트: 손목은 코보다 위에서 모이고, 팔꿈치는 어깨보다 바깥. */
-    fun heart(centerX: Float = 0.5f, w: Float = 0.2f) = person(
-        centerX, w,
-        mapOf(
-            PoseIndex.LEFT_ELBOW to (centerX + w * 0.8f to 0.30f),
-            PoseIndex.RIGHT_ELBOW to (centerX - w * 0.8f to 0.30f),
-            PoseIndex.LEFT_WRIST to (centerX + w * 0.1f to 0.12f),
-            PoseIndex.RIGHT_WRIST to (centerX - w * 0.1f to 0.12f),
-        ),
-    )
-
     fun frame(vararg people: Person, gesture: GestureResult? = null, ts: Long = 0L) =
         VisionFrame(people.toList(), gesture, null, ts, imageWidth = 640, imageHeight = 480)
 
