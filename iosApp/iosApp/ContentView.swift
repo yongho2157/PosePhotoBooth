@@ -4,6 +4,7 @@ import UIKit
 
 struct ComposeView: UIViewControllerRepresentable {
     let camera: CameraService
+    let llm: LlmService
 
     func makeUIViewController(context: Self.Context) -> UIViewController {
         MainViewControllerKt.MainViewController(
@@ -11,6 +12,7 @@ struct ComposeView: UIViewControllerRepresentable {
             capturer: camera,
             decoder: camera,
             timelapse: camera.timelapse,
+            llm: llm,
             previewView: camera.previewView
         )
     }
@@ -20,9 +22,10 @@ struct ComposeView: UIViewControllerRepresentable {
 
 struct ContentView: View {
     @State private var camera = CameraService()
+    @State private var llm = LlmService()
 
     var body: some View {
-        ComposeView(camera: camera)
+        ComposeView(camera: camera, llm: llm)
             .ignoresSafeArea()
             .statusBarHidden(true)
             .persistentSystemOverlays(.hidden)

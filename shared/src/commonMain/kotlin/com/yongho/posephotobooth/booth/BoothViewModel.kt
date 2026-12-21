@@ -30,6 +30,7 @@ import com.yongho.posephotobooth.model.ReviewDecision
 import com.yongho.posephotobooth.model.RgbaImage
 import com.yongho.posephotobooth.model.StripFrame
 import com.yongho.posephotobooth.model.VisionFrame
+import com.yongho.posephotobooth.model.VisionMode
 import com.yongho.posephotobooth.photo.Bmp
 import com.yongho.posephotobooth.photo.PrintImage
 import com.yongho.posephotobooth.photo.PrintImageEncoder
@@ -38,6 +39,11 @@ import com.yongho.posephotobooth.photo.StripLayout
 import com.yongho.posephotobooth.photo.boothDate
 import com.yongho.posephotobooth.platform.AppStorage
 import com.yongho.posephotobooth.platform.SettingsStore
+import com.yongho.posephotobooth.recommend.LlmBench
+import com.yongho.posephotobooth.recommend.LlmBenchReport
+import com.yongho.posephotobooth.recommend.NoTextGenerator
+import com.yongho.posephotobooth.recommend.PoseContext
+import com.yongho.posephotobooth.recommend.TextGenerator
 import com.yongho.posephotobooth.resources.Res
 import com.yongho.posephotobooth.vision.MissionJudge
 import com.yongho.posephotobooth.vision.PhotoCapturer
@@ -48,6 +54,7 @@ import com.yongho.posephotobooth.vision.participants
 import com.yongho.posephotobooth.vision.TimelapseOptions
 import com.yongho.posephotobooth.vision.TimelapseRecorder
 import com.yongho.posephotobooth.vision.VisionEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -83,6 +90,8 @@ class BoothDeps(
     /** null이면 설정 화면의 Supabase로 올린다. 테스트에서 바꿔 끼운다. */
     val cloud: CloudUploader? = null,
     val timelapse: TimelapseRecorder = NoTimelapseRecorder,
+    /** 포즈 추천용 언어 모델(패드 안에서 돈다). 없는 플랫폼은 NoTextGenerator. */
+    val llm: TextGenerator = NoTextGenerator,
 )
 
 /** QR(사진·타임랩스 받기) 준비 상태. */
@@ -110,6 +119,9 @@ class FrameOverlay(val image: RgbaImage, val bitmap: ImageBitmap)
 class StripBundle(val picked: List<Int>, val print: PrintImage, val preview: ImageBitmap?)
 
 enum class TrialMark(val label: String) { START("start"), SUCCESS("success"), FAIL("fail") }
+
+/** 설정 화면 "추천 모델 시험"의 진행 상황과 결과. */
+data class LlmTestState(val running: Boolean = false, val lines: List<String> = emptyList())
 
 data class BoothUiState(
     val state: BoothState = BoothState.ERROR,
@@ -222,6 +234,9 @@ class BoothViewModel(
     private var shareId: String? = null
     private var timelapseCount = 0
     private val uploader: CloudUploader by lazy { deps.cloud ?: SupabaseUploader({ _settings.value.cloud }) }
+
+    private val _llmTest = MutableStateFlow(LlmTestState())
+    val llmTest: StateFlow<LlmTestState> = _llmTest.asStateFlow()
 
     /** PNG 프레임. 파일이 없으면 null이고, 그때 PNG 프레임 설정은 컬러드로 그린다. */
     private val _frameOverlay = MutableStateFlow<FrameOverlay?>(null)
@@ -951,6 +966,62 @@ class BoothViewModel(
         viewModelScope.launch { mock.simulateKey(code) }
     }
 
+    // ---- 포즈 추천 모델 시험 ----
+
+    /**
+     * 문서 폴더에 넣어 둔 추천 모델(.litertlm)을 불러와 몇 번 추천시켜 보고, 걸린 시간·메모리·포즈 인식 속도를 잰다.
+     * 결과는 설정 화면과 로그(LLM_TEST)에 남는다. 아직 촬영 흐름에는 쓰지 않는다(docs/pose-recommender.md).
+     */
+    fun runLlmTest(useGpu: Boolean) {
+        if (_llmTest.value.running) return
+        val llm = deps.llm
+        if (!llm.available) {
+            _llmTest.value = LlmTestState(
+                lines = listOf("이 앱에는 모델 실행 라이브러리(LiteRTLM)가 없어요.", "docs/pose-recommender.md의 1번을 먼저 해 주세요."),
+            )
+            return
+        }
+        val model = findModelFile()
+        if (model == null) {
+            _llmTest.value = LlmTestState(
+                lines = listOf("문서 폴더에 $MODEL_EXTENSION 파일이 없어요.", "파일 앱 > 나의 iPad > 포즈부스에 모델 파일을 넣어 주세요."),
+            )
+            return
+        }
+        _llmTest.value = LlmTestState(running = true, lines = listOf("시험을 준비하는 중…"))
+        viewModelScope.launch {
+            // 포즈 인식이 꺼진 화면(대기)에서도 인식 속도가 얼마나 떨어지는지 보려고, 시험하는 동안 켜 둔다.
+            if (currentModes().isEmpty()) deps.vision.setModes(setOf(VisionMode.POSE))
+            delay(LLM_TEST_WARMUP_MS)
+            val report = try {
+                LlmBench.run(
+                    llm = llm,
+                    modelPath = model.toString(),
+                    modelName = model.name,
+                    useGpu = useGpu,
+                    live = PoseContext.from(freshFrame(), _settings.value.thresholds),
+                    fps = { _ui.value.fps },
+                    onProgress = { step -> _llmTest.value = LlmTestState(running = true, lines = listOf(step)) },
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                LlmBenchReport(ok = false, lines = listOf("시험 중 오류: ${e.message ?: e::class.simpleName}"), csv = "ok=0;error=exception")
+            } finally {
+                updateVisionModes()
+            }
+            _llmTest.value = LlmTestState(lines = report.lines)
+            log(LogEventType.LLM_TEST, extra = report.csv)
+        }
+    }
+
+    /** 문서 폴더 바로 아래의 .litertlm 파일. 여러 개면 이름순으로 첫 번째를 쓴다. */
+    private fun findModelFile(): Path? = runCatching {
+        SystemFileSystem.list(Path(deps.storage.documentsDir))
+            .filter { it.name.endsWith(MODEL_EXTENSION, ignoreCase = true) }
+            .minByOrNull { it.name }
+    }.getOrNull()
+
     // ---- 로그 ----
 
     @OptIn(ExperimentalTime::class)
@@ -994,6 +1065,10 @@ class BoothViewModel(
         /** PNG 프레임 파일 이름(문서 폴더 또는 composeResources/files). */
         const val FRAME_FILE = "frame.png"
         const val FPS_WINDOW = 30
+
+        /** 추천 모델 시험 전에 포즈 인식 FPS가 자리 잡을 때까지 기다리는 시간. */
+        const val LLM_TEST_WARMUP_MS = 1_500L
+        const val MODEL_EXTENSION = ".litertlm"
 
         /** UTC 기준 yyyyMMdd-HHmmss. */
         @OptIn(ExperimentalTime::class)

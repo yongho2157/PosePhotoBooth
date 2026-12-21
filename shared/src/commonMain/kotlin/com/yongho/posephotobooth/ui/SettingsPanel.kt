@@ -196,6 +196,18 @@ fun SettingsPanel(
             Text("QR이 여는 주소: ${cloud.downloadUrl("<id>")}", style = MaterialTheme.typography.bodySmall)
             Text("마지막 업로드: ${ui.share.name}${ui.downloadUrl?.let { " · $it" } ?: ""}", style = MaterialTheme.typography.bodySmall)
 
+            Section("포즈 추천 모델 (시험)")
+            val llmTest by vm.llmTest.collectAsState()
+            Text(
+                "문서 폴더의 .litertlm 모델로 미션을 몇 번 추천시켜 보고 시간·메모리·포즈 인식 속도를 재요. 아직 촬영에는 쓰지 않아요.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { vm.runLlmTest(useGpu = false) }, enabled = !llmTest.running) { Text("추천 모델 시험 (CPU)") }
+                OutlinedButton(onClick = { vm.runLlmTest(useGpu = true) }, enabled = !llmTest.running) { Text("GPU로 시험") }
+            }
+            llmTest.lines.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+
             Section("디버그와 로그")
             SwitchRow("디버그 오버레이", settings.debugOverlay) { v -> update { it.copy(debugOverlay = v) } }
             SwitchRow("RESULT 10Hz 전부 기록", settings.logAllResults) { v -> update { it.copy(logAllResults = v) } }

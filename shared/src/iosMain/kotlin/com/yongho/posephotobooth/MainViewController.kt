@@ -10,7 +10,7 @@ import platform.UIKit.UIView
 import platform.UIKit.UIViewController
 
 /**
- * Swift가 카메라와 인식을 구현해서 넘긴다.
+ * Swift가 카메라와 인식, 포즈 추천 모델 실행을 구현해서 넘긴다.
  * @param previewView AVCaptureVideoPreviewLayer를 가진 뷰. Compose 아래에 깔린다.
  */
 fun MainViewController(
@@ -18,6 +18,7 @@ fun MainViewController(
     capturer: IosPhotoCapturer,
     decoder: IosPhotoDecoder,
     timelapse: TimelapseRecorder,
+    llm: IosTextGenerator,
     previewView: UIView,
 ): UIViewController {
     val storage = IosStorage()
@@ -27,6 +28,7 @@ fun MainViewController(
         decoder = IosPhotoDecoderAdapter(decoder),
         storage = storage,
         timelapse = timelapse,
+        llm = IosTextGeneratorAdapter(llm),
     )
     val controller = ComposeUIViewController {
         App(deps) { modifier ->

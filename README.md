@@ -22,6 +22,7 @@ PosePhotoBooth/
 │     │  ├─ booth/                  # BoothViewModel, 상태별 인식 모드(VisionModes)
 │     │  ├─ ble/                    # Protocol, BoothLink, KableBoothLink, MockBoothLink, PhotoReceiver
 │     │  ├─ vision/                 # VisionEngine 등 플랫폼 인터페이스, MissionJudge, PositionGuide
+│     │  ├─ recommend/              # 포즈 추천(시험 단계): PoseContext, 프롬프트, TextGenerator, LlmBench
 │     │  ├─ photo/                  # PrintImageEncoder(자르기·축소·흑백·보정·디더링·패킹), Bmp
 │     │  ├─ log/                    # ExperimentLogger (CSV)
 │     │  ├─ platform/               # AppStorage, SettingsStore
@@ -154,6 +155,10 @@ ESP32 펌웨어가 준비되기 전에는 **다른 안드로이드 폰의 nRF Co
 
 - **타임랩스**: 첫 미션부터 출력 시작까지 인식용 카메라 프레임을 0.5초마다 한 장씩 골라 15fps MP4로 묶습니다(7.5배속, 긴 변 720px, 출력과 같은 좌우 반전). 다시 찍기는 같은 영상에 이어 담고, 출력 전에 처음 화면으로 돌아가면 버립니다. 파일은 `timelapse/posebooth_<세션>_<n>.mp4`이고 설정 화면의 "마지막 타임랩스 내보내기"로 꺼낼 수 있습니다. 구현은 iPad `TimelapseWriter.swift`(AVAssetWriter), Android `AndroidTimelapse.kt`(MediaCodec)입니다.
 - **QR**: 출력하는 동안 컬러 네컷 한 장(`strip.jpg`)과 타임랩스를 Supabase Storage에 올리고, 완료 화면에 다운로드 페이지(`docs/download/index.html`) QR을 띄웁니다. 완료 화면은 손님이 "완료"를 누를 때까지 떠 있습니다. QR 인코더는 직접 구현했습니다(`qr/QrCode.kt`). 설정 방법은 [`docs/cloud-setup.md`](docs/cloud-setup.md)에 있습니다. 설정이 비어 있으면 QR 없이 출력만 합니다.
+
+## 포즈 추천 모델 (시험 단계)
+
+미션을 무작위로 뽑는 대신 패드 안의 작은 언어 모델(LiteRT-LM + Gemma 3 270M)이 인원·간격·키 차이를 보고 고르게 하려는 작업입니다. 지금은 설정 화면의 **포즈 추천 모델 (시험)** 버튼으로 이 iPad에서 시간·메모리·포즈 인식 속도를 재는 것까지 들어 있고, 촬영 흐름은 그대로입니다. 패키지 추가와 모델 파일 넣는 방법, 결과 읽는 법은 [`docs/pose-recommender.md`](docs/pose-recommender.md)에 있습니다.
 
 ## 2단계 이후 (자리만 있음)
 

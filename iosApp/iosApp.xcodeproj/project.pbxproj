@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		5E1A0C0F2B7D4F60A1000001 /* MediaPipeTasksVision in Frameworks */ = {isa = PBXBuildFile; productRef = 5E1A0C0F2B7D4F60A1000002 /* MediaPipeTasksVision */; };
+		5E1A0C0F2B7D4F60A1000011 /* LiteRTLM in Frameworks */ = {isa = PBXBuildFile; productRef = 5E1A0C0F2B7D4F60A1000012 /* LiteRTLM */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -64,6 +65,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				5E1A0C0F2B7D4F60A1000001 /* MediaPipeTasksVision in Frameworks */,
+				5E1A0C0F2B7D4F60A1000011 /* LiteRTLM in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -111,6 +113,7 @@
 			name = iosApp;
 			packageProductDependencies = (
 				5E1A0C0F2B7D4F60A1000002 /* MediaPipeTasksVision */,
+				5E1A0C0F2B7D4F60A1000012 /* LiteRTLM */,
 			);
 			productName = iosApp;
 			productReference = C08CB21BC9A2E0AF5C57CB6D /* PosePhotoBooth.app */;
@@ -142,6 +145,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				5E1A0C0F2B7D4F60A1000003 /* XCLocalSwiftPackageReference "MediaPipeVision" */,
+				5E1A0C0F2B7D4F60A1000013 /* XCRemoteSwiftPackageReference "LiteRT-LM" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 6FA6E52A34EC533AEFDD58B1 /* Products */;
@@ -411,11 +415,27 @@
 		};
 /* End XCLocalSwiftPackageReference section */
 
+/* Begin XCRemoteSwiftPackageReference section */
+		5E1A0C0F2B7D4F60A1000013 /* XCRemoteSwiftPackageReference "LiteRT-LM" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/google-ai-edge/LiteRT-LM.git";
+			requirement = {
+				kind = exactVersion;
+				version = 0.21.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
 /* Begin XCSwiftPackageProductDependency section */
 		5E1A0C0F2B7D4F60A1000002 /* MediaPipeTasksVision */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 5E1A0C0F2B7D4F60A1000003 /* XCLocalSwiftPackageReference "MediaPipeVision" */;
 			productName = MediaPipeTasksVision;
+		};
+		5E1A0C0F2B7D4F60A1000012 /* LiteRTLM */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 5E1A0C0F2B7D4F60A1000013 /* XCRemoteSwiftPackageReference "LiteRT-LM" */;
+			productName = LiteRTLM;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
