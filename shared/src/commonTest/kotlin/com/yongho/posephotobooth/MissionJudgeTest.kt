@@ -94,7 +94,10 @@ class MissionJudgeTest {
     fun heartMissionIsRemoved() {
         // 2번은 비워 둔 번호다. ESP32가 보내도 미션으로 받지 않는다.
         assertEquals(null, Mission.fromId(2))
-        assertEquals(listOf(1, 3, 4), Mission.entries.map { it.id })
+        // 처음부터 ESP32와 맞춘 번호는 그대로다.
+        assertEquals(Mission.MANSE, Mission.fromId(1))
+        assertEquals(Mission.VICTORY, Mission.fromId(3))
+        assertEquals(Mission.SMILE, Mission.fromId(4))
     }
 
     @Test

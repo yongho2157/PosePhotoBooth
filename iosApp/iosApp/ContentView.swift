@@ -10,6 +10,7 @@ struct ComposeView: UIViewControllerRepresentable {
             vision: camera,
             capturer: camera,
             decoder: camera,
+            timelapse: camera.timelapse,
             previewView: camera.previewView
         )
     }

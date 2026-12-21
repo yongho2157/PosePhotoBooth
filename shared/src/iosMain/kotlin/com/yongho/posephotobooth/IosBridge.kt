@@ -27,6 +27,9 @@ class IosRgba(val data: NSData, val width: Int, val height: Int)
 interface IosPhotoDecoder {
     /** JPEG을 풀어 긴 변이 maxSide 이하가 되게 줄인다. */
     fun decode(jpeg: NSData, maxSide: Int): IosRgba?
+
+    /** RGBA를 JPEG(quality 0~1)으로 만든다. 실패하면 null. */
+    fun encodeJpeg(rgba: IosRgba, quality: Double): NSData?
 }
 
 /** Swift에서 MediaPipe 카테고리 이름을 Gesture로 바꿀 때 쓴다. */
@@ -64,5 +67,17 @@ internal class IosPhotoDecoderAdapter(private val swift: IosPhotoDecoder) : Phot
             (0xFF shl 24) or (r shl 16) or (g shl 8) or b
         }
         return RgbaImage(rgba.width, rgba.height, pixels)
+    }
+
+    override fun encodeJpeg(image: RgbaImage, quality: Int): ByteArray? {
+        val bytes = ByteArray(image.pixels.size * 4)
+        image.pixels.forEachIndexed { i, p ->
+            val o = i * 4
+            bytes[o] = (p shr 16).toByte()
+            bytes[o + 1] = (p shr 8).toByte()
+            bytes[o + 2] = p.toByte()
+            bytes[o + 3] = 0xFF.toByte()
+        }
+        return swift.encodeJpeg(IosRgba(bytes.toNSData(), image.width, image.height), quality / 100.0)?.toByteArray()
     }
 }

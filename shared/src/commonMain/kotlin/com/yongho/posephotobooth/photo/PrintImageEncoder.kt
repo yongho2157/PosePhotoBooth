@@ -23,12 +23,37 @@ class PrintImage(val width: Int, val height: Int, val data: ByteArray) {
     }
 }
 
+/**
+ * 네컷 스트립 배치(디자인 프레임 "컬러드"). 위 왼쪽에 로고 두 줄, 그 아래 컷 네 장을 놓고 아래 칸은 두지 않는다.
+ * 컷 사이(GAP)는 테두리 있는 프레임(테두리 최대 4px씩)에서도 바탕이 보일 만큼 띄운다.
+ * 폭 384는 감열지 폭과 같다.
+ */
+object StripLayout {
+    const val WIDTH = 384
+    const val HEIGHT = 1216
+    const val CUTS = 4
+    const val CUT_WIDTH = 336
+    const val CUT_HEIGHT = 267
+    const val MARGIN_X = 24
+    const val TOP = 75
+    const val GAP = 16
+
+    /** 로고 "POSE BOOTH"(속이 찬 굵은 점 글꼴, 폭 207px) 윗줄. 점 하나가 LOGO_SCALE px다. */
+    const val LOGO_TOP = 18
+    const val LOGO_SCALE = 3
+
+    /** 로고 아래 날짜(속이 빈 점 글꼴) 줄. 로고 높이(7칸 × 3px) + 7px 아래. */
+    const val CAPTION_TOP = 46
+
+    fun cutTop(i: Int) = TOP + i * (CUT_HEIGHT + GAP)
+}
+
 object PrintImageEncoder {
     const val PRINT_WIDTH = 384
     const val PRINT_HEIGHT = 480
 
     /**
-     * 1. 4:5 비율로 가운데 자르기 → 2. 384×480으로 줄이기 → 3. 흑백(Y = 0.299R + 0.587G + 0.114B)
+     * 1. 4:5 비율로 자르기(framingCrop) → 2. 384×480으로 줄이기 → 3. 흑백(Y = 0.299R + 0.587G + 0.114B)
      * → 4. 밝기·대비·감마 → 5. 디더링 → 6. 패킹.
      * 좌우 반전(options.mirror)은 자르기 전에 적용한다.
      */
@@ -42,7 +67,7 @@ object PrintImageEncoder {
     ): PrintImage {
         require(rgba.size == width * height) { "rgba.size=${rgba.size}, expected ${width * height}" }
         require(outWidth % 8 == 0) { "outWidth must be a multiple of 8" }
-        val crop = centerCrop(width, height, outWidth, outHeight)
+        val crop = framingCrop(width, height, outWidth, outHeight)
         val gray = resizeToGray(rgba, width, crop, outWidth, outHeight, options.mirror)
         adjust(gray, options)
         val bits = when (options.dither) {
@@ -55,17 +80,51 @@ object PrintImageEncoder {
     fun encode(image: RgbaImage, options: EncodeOptions = EncodeOptions()): PrintImage =
         encode(image.pixels, image.width, image.height, options)
 
+    /**
+     * 네컷 스트립(디자인 프레임 "컬러드"의 흑백판). 고른 사진 네 장을 컷 비율로 잘라 위에서부터 놓고,
+     * 위 왼쪽에 로고와 caption(날짜, 외곽선)을 찍는다. 사진마다 따로 디더링해서 흰 여백에 점이 번지지 않게 한다.
+     */
+    fun encodeStrip(photos: List<RgbaImage>, caption: String, options: EncodeOptions = EncodeOptions()): PrintImage {
+        require(photos.size == StripLayout.CUTS) { "need ${StripLayout.CUTS} photos, got ${photos.size}" }
+        val w = StripLayout.WIDTH
+        val bits = BooleanArray(w * StripLayout.HEIGHT)
+        photos.forEachIndexed { i, img ->
+            val cw = StripLayout.CUT_WIDTH
+            val ch = StripLayout.CUT_HEIGHT
+            val gray = resizeToGray(img.pixels, img.width, framingCrop(img.width, img.height, cw, ch), cw, ch, options.mirror)
+            adjust(gray, options)
+            val cut = when (options.dither) {
+                DitherMode.FLOYD_STEINBERG -> floydSteinberg(gray, cw, ch)
+                DitherMode.BAYER_8X8 -> bayer8(gray, cw, ch)
+            }
+            val top = StripLayout.cutTop(i)
+            for (y in 0 until ch) cut.copyInto(bits, (top + y) * w + StripLayout.MARGIN_X, y * cw, (y + 1) * cw)
+        }
+        drawHeader(bits, w, caption, scale = 1)
+        return PrintImage(w, StripLayout.HEIGHT, pack(bits, w, StripLayout.HEIGHT))
+    }
+
+    /** 로고와 날짜(스트립은 위 왼쪽 두 줄). scale은 배율(인쇄 1, 컬러 이미지 ColorStripImage.SCALE), 자리는 layout을 따른다. */
+    internal fun drawHeader(bits: BooleanArray, w: Int, caption: String, scale: Int, layout: FrameLayout = FrameLayout.STRIP) {
+        val dot = StripLayout.LOGO_SCALE * scale
+        PixelFont.draw(bits, w, "POSE BOOTH", left = layout.logoLeft * scale, top = layout.logoTop * scale, scale = dot, bold = true)
+        PixelFont.drawOutlined(bits, w, caption, left = layout.captionLeft * scale, top = layout.captionTop * scale, scale = dot, stroke = scale, bold = true)
+    }
+
     /** 자를 영역(원본 좌표). */
     internal data class Crop(val x: Int, val y: Int, val w: Int, val h: Int)
 
-    internal fun centerCrop(width: Int, height: Int, outWidth: Int, outHeight: Int): Crop {
-        // width/height 가 outWidth/outHeight 보다 넓으면 좌우를, 아니면 위아래를 자른다.
+    /**
+     * outWidth:outHeight 비율로 자를 영역. 넓으면 좌우를 똑같이 자르고, 길면 위아래를 1:2로 잘라 위쪽을 더 남긴다.
+     * 세로 화면에서 찍은 사진(3:4)을 가로 컷(4:3)에 넣을 때 머리가 잘리지 않게 하려는 것이다.
+     */
+    internal fun framingCrop(width: Int, height: Int, outWidth: Int, outHeight: Int): Crop {
         return if (width.toLong() * outHeight > height.toLong() * outWidth) {
             val w = (height.toLong() * outWidth / outHeight).toInt()
             Crop((width - w) / 2, 0, w, height)
         } else {
             val h = (width.toLong() * outHeight / outWidth).toInt()
-            Crop(0, (height - h) / 2, width, h)
+            Crop(0, (height - h) / 3, width, h)
         }
     }
 

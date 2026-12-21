@@ -26,6 +26,8 @@ object PoseIndex {
     const val RIGHT_ELBOW = 14
     const val LEFT_WRIST = 15
     const val RIGHT_WRIST = 16
+    const val LEFT_INDEX = 19
+    const val RIGHT_INDEX = 20
     const val COUNT = 33
 
     /** 디버그 오버레이에 그릴 뼈대 연결선. */

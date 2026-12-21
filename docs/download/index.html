@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>포즈부스 사진 받기</title>
+<style>
+  :root {
+    --ink: #141414;
+    --paper: #F6F3EC;
+    --muted: #A39E92;
+    --line: #3A3833;
+    --accent: #FF5B2E;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--ink);
+    color: var(--paper);
+    font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+    -webkit-text-size-adjust: 100%;
+  }
+  main { max-width: 520px; margin: 0 auto; padding: 28px 16px 48px; }
+  header { display: flex; align-items: center; gap: 10px; margin-bottom: 20px; }
+  .dot { width: 12px; height: 12px; border-radius: 6px; background: var(--accent); }
+  .brand { font-weight: 800; letter-spacing: 0.18em; font-size: 15px; }
+  h1 { margin: 0 0 6px; font-size: 30px; line-height: 1.2; }
+  .lead { margin: 0 0 24px; color: #D6D1C5; font-size: 16px; line-height: 1.5; }
+  section { margin-bottom: 28px; }
+  h2 { font-size: 15px; font-weight: 700; color: var(--muted); margin: 0 0 10px; }
+  .frame { background: var(--paper); padding: 10px; border-radius: 4px; }
+  .frame img, .frame video { display: block; width: 100%; height: auto; background: #2A2926; }
+  .strip { max-width: 300px; margin: 0 auto; }
+  .strip.wide { max-width: none; }
+  .save {
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    margin-top: 12px; min-height: 52px; border-radius: 14px;
+    background: var(--accent); color: var(--ink);
+    font-size: 17px; font-weight: 800; text-decoration: none;
+  }
+  .save:active { opacity: 0.8; }
+  .tip { margin: 8px 0 0; font-size: 14px; color: var(--muted); line-height: 1.5; }
+  .notice { border: 1.5px solid var(--line); border-radius: 16px; padding: 20px; font-size: 16px; line-height: 1.6; }
+  [hidden] { display: none !important; }
+  footer { margin-top: 36px; font-size: 13px; color: var(--muted); line-height: 1.6; }
+</style>
+</head>
+<body>
+<main>
+  <header><span class="dot" aria-hidden="true"></span><span class="brand">POSE BOOTH</span></header>
+  <h1>오늘의 포즈 네 컷</h1>
+  <p class="lead">사진과 찍는 모습 영상을 저장해 가세요.</p>
+
+  <p id="loading" class="notice">불러오는 중이에요…</p>
+  <p id="missing" class="notice" hidden>사진을 찾을 수 없어요. 아직 올라가는 중일 수 있으니 잠시 뒤 다시 열어 주세요.</p>
+
+  <section id="photoSection" hidden>
+    <h2>사진</h2>
+    <div class="frame strip"><img id="photo" alt="포즈부스 네 컷 사진"></div>
+    <a id="photoSave" class="save" href="#">사진 저장</a>
+    <p class="tip">아이폰은 사진을 길게 누르면 '사진 앱에 추가'로 바로 저장돼요.</p>
+  </section>
+
+  <section id="videoSection" hidden>
+    <h2>찍는 모습 영상</h2>
+    <div class="frame"><video id="video" controls playsinline muted loop preload="metadata"></video></div>
+    <a id="videoSave" class="save" href="#">영상 저장</a>
+  </section>
+
+  <footer>피지컬미디어 9조 포즈부스</footer>
+</main>
+<script>
+  // 배포할 때 바꾸는 값: Supabase 프로젝트 주소와 공개 버킷 이름(docs/cloud-setup.md 참고).
+  const SUPABASE_URL = "https://wcbhznmwzpmyhvnqozxc.supabase.co";
+  const BUCKET = "booth";
+
+  const id = new URLSearchParams(location.search).get("id") || "";
+  const show = (el, on) => { el.hidden = !on; };
+  const $ = (name) => document.getElementById(name);
+
+  function fileUrl(name, download) {
+    const base = `${SUPABASE_URL}/storage/v1/object/public/${BUCKET}/sessions/${id}/${name}`;
+    return download ? `${base}?download=posebooth-${id.slice(0, 8)}-${name}` : base;
+  }
+
+  // 앱이 만드는 id는 32자리 16진수다. 다른 값은 요청하지 않는다.
+  if (!/^[0-9a-f]{32}$/.test(id)) {
+    show($("loading"), false);
+    show($("missing"), true);
+  } else {
+    let photoOk = null;
+    let videoOk = null;
+    const settle = () => {
+      if (photoOk === null || videoOk === null) return;
+      show($("loading"), false);
+      show($("missing"), !photoOk && !videoOk);
+    };
+
+    // 8컷 모드는 네 컷을 이어 붙인 한 장(strip.jpg), 한 장 모드는 photo.jpg를 올린다. 앞에서부터 있는 것을 보여 준다.
+    const names = ["strip.jpg", "photo.jpg"];
+    const img = $("photo");
+    let tried = 0;
+    img.onload = () => {
+      // 가로로 넓은 프레임(와이드)은 좁은 스트립 폭에 가두지 않는다.
+      img.parentElement.classList.toggle("wide", img.naturalWidth > img.naturalHeight);
+      $("photoSave").href = fileUrl(names[tried], true);
+      photoOk = true;
+      show($("photoSection"), true);
+      settle();
+    };
+    img.onerror = () => {
+      if (++tried < names.length) {
+        img.src = fileUrl(names[tried], false);
+      } else {
+        photoOk = false;
+        settle();
+      }
+    };
+    img.src = fileUrl(names[0], false);
+
+    const video = $("video");
+    video.onloadedmetadata = () => { videoOk = true; show($("videoSection"), true); settle(); };
+    video.onerror = () => { videoOk = false; settle(); };
+    video.src = fileUrl("timelapse.mp4", false);
+    $("videoSave").href = fileUrl("timelapse.mp4", true);
+
+    // 아이폰 사파리는 누르기 전까지 영상 정보를 안 불러올 때가 있다. 사진이 있으면 영상 칸도 열어 둔다.
+    setTimeout(() => {
+      if (videoOk === null) {
+        videoOk = photoOk === true;
+        show($("videoSection"), videoOk);
+      }
+      if (photoOk === null) photoOk = false;
+      settle();
+    }, 6000);
+  }
+</script>
+</body>
+</html>

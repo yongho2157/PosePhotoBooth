@@ -54,6 +54,9 @@ class AndroidCamera(private val context: Context) : VisionEngine, PhotoCapturer 
         implementationMode = PreviewView.ImplementationMode.COMPATIBLE
     }
 
+    /** 분석 프레임을 함께 받아 타임랩스를 만든다. */
+    val timelapse = AndroidTimelapse()
+
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private val captureExecutor = Executors.newSingleThreadExecutor()
 
@@ -127,10 +130,12 @@ class AndroidCamera(private val context: Context) : VisionEngine, PhotoCapturer 
 
     private fun analyze(proxy: ImageProxy) {
         try {
+            // 비트맵 변환은 인식이나 타임랩스가 쓸 때만 한다.
+            val bitmap by lazy { proxy.toBitmap().rotated(proxy.imageInfo.rotationDegrees) }
+            if (timelapse.wantsFrame(SystemClock.uptimeMillis())) timelapse.append(bitmap)
             val callback = onFrame ?: return
             val m = modes
             if (m.isEmpty() || !ensureModels()) return
-            val bitmap = proxy.toBitmap().rotated(proxy.imageInfo.rotationDegrees)
             val ts = maxOf(SystemClock.uptimeMillis(), lastTimestamp + 1)
             lastTimestamp = ts
             val image = BitmapImageBuilder(bitmap).build()

@@ -35,14 +35,21 @@ fun BoothScreen(vm: BoothViewModel, cameraPreview: @Composable (Modifier) -> Uni
     val ui by vm.ui.collectAsState()
     val settings by vm.settings.collectAsState()
     val frame by vm.frame.collectAsState()
+    val frameOverlay by vm.frameOverlay.collectAsState()
     var settingsOpen by remember { mutableStateOf(false) }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(Modifier.fillMaxSize().background(BoothColors.Ink)) {
         cameraPreview(Modifier.fillMaxSize())
 
         if (settings.debugOverlay) SkeletonOverlay(frame, Modifier.fillMaxSize())
 
-        StateOverlay(ui, settings, frame, Modifier.fillMaxSize())
+        val actions = remember(vm) {
+            BoothActions(
+                vm::togglePhoto, vm::clearSelection, vm::confirmPrint, vm::finishDone,
+                vm::selectFrame, vm::confirmFrame, vm::goToFilter, vm::backToSelect, vm::selectFilter,
+            )
+        }
+        StateOverlay(ui, settings, frame, actions, Modifier.fillMaxSize(), frameOverlay)
 
         StatusBar(ui, Modifier.align(Alignment.TopStart).fillMaxWidth())
 
@@ -71,14 +78,14 @@ fun BoothScreen(vm: BoothViewModel, cameraPreview: @Composable (Modifier) -> Uni
 @Composable
 private fun StatusBar(ui: BoothUiState, modifier: Modifier = Modifier) {
     val color = when (ui.linkState) {
-        LinkState.CONNECTED -> Color(0xFF4CAF50)
-        LinkState.SCANNING, LinkState.CONNECTING -> Color(0xFFFFC107)
-        LinkState.DISCONNECTED -> Color(0xFFF44336)
+        LinkState.CONNECTED -> BoothColors.Good
+        LinkState.SCANNING, LinkState.CONNECTING -> BoothColors.Accent
+        LinkState.DISCONNECTED -> BoothColors.Error
     }
     Row(modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(
             Modifier
-                .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(50))
+                .background(BoothColors.Ink.copy(alpha = 0.6f), RoundedCornerShape(50))
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -86,7 +93,7 @@ private fun StatusBar(ui: BoothUiState, modifier: Modifier = Modifier) {
             Spacer(Modifier.width(8.dp))
             Text(
                 text = "${if (ui.mockMode) "Mock" else "BLE"} · ${ui.linkState.label}",
-                color = Color.White,
+                color = BoothColors.Muted,
                 fontSize = 14.sp,
             )
         }

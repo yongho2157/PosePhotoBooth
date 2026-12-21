@@ -85,16 +85,16 @@ class PrintImageEncoderTest {
     }
 
     @Test
-    fun centerCropKeeps4by5() {
+    fun framingCropKeeps4by5() {
         // 가로로 긴 영상은 좌우를 자른다: 640×480 → 384×480
-        val c1 = PrintImageEncoder.centerCrop(640, 480, 384, 480)
+        val c1 = PrintImageEncoder.framingCrop(640, 480, 384, 480)
         assertEquals(128, c1.x)
         assertEquals(384, c1.w)
         assertEquals(480, c1.h)
-        // 세로로 긴 영상은 위아래를 자른다: 480×800 → 480×600
-        val c2 = PrintImageEncoder.centerCrop(480, 800, 384, 480)
+        // 세로로 긴 영상은 위아래를 자르되 위쪽을 더 남긴다(위 1 : 아래 2): 480×800 → 480×600, 위 66 · 아래 134
+        val c2 = PrintImageEncoder.framingCrop(480, 800, 384, 480)
         assertEquals(0, c2.x)
-        assertEquals(100, c2.y)
+        assertEquals(66, c2.y)
         assertEquals(600, c2.h)
     }
 

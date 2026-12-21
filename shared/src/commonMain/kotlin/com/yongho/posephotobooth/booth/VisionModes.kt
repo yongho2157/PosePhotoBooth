@@ -17,8 +17,9 @@ object VisionModes {
     }
 
     fun forMission(mission: Mission?): Set<VisionMode> = when (mission) {
-        Mission.MANSE, null -> setOf(VisionMode.POSE)
-        Mission.VICTORY -> setOf(VisionMode.GESTURE)
+        Mission.VICTORY, Mission.THUMBS_UP -> setOf(VisionMode.GESTURE)
         Mission.SMILE -> setOf(VisionMode.FACE)
+        // 나머지는 모두 몸 관절로 판정한다.
+        else -> setOf(VisionMode.POSE)
     }
 }

@@ -6,6 +6,8 @@
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
 
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- 사진·타임랩스를 Supabase에 올린다(QR 받기). -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- Android 11 이하: BLE 스캔에 위치 권한이 필요하다. -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />

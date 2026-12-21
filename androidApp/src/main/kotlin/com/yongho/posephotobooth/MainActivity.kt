@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
             capturer = camera,
             decoder = AndroidPhotoDecoder,
             storage = AndroidStorage(applicationContext),
+            timelapse = camera.timelapse,
         )
 
         onPermissionsChanged()

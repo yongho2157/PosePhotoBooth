@@ -1,4 +1,4 @@
-TEAM_ID=
+TEAM_ID=8U5AUHQ96C
 
 PRODUCT_NAME=PosePhotoBooth
 PRODUCT_BUNDLE_IDENTIFIER=com.yongho.posephotobooth$(TEAM_ID)

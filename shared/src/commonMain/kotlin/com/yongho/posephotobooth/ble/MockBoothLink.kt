@@ -29,14 +29,21 @@ data class MockTiming(
     val photoFrameMs: Long = 15,
     val printMs: Long = 2_000,
     val doneToIdleMs: Long = 5_000,
+    /** 한 판의 컷 수. 1이면 예전 한 장 모드. 네 컷이면 고를 것 없이 찍은 네 장이 그대로 나간다. */
+    val cuts: Int = 4,
+    /** 찰칵 뒤 다음 컷 미션까지. */
+    val betweenCutsMs: Long = 1_500,
+    /** 미션을 이 시간 안에 못 하면 그냥 3·2·1을 시작한다(여러 컷이 한 미션에서 멈추지 않게). */
+    val missionTimeoutMs: Long = 10_000,
 )
 
 /**
  * ESP32 없이 개발할 수 있게 ESP32 상태 머신을 흉내 낸다.
- * 사람 감지(시간이 지나면 감지된 것으로 봄) → 설 자리 안내 → 무작위 미션 → N/K 판정 → 3·2·1 → CAPTURE
- * → 손동작 판정 → SEND_PHOTO → PRINT_DONE → IDLE.
+ * 사람 감지(시간이 지나면 감지된 것으로 봄) → 설 자리 안내 → [CUT n/4 → 미션 → N/K 판정(또는 시간 초과) → 3·2·1 → CAPTURE] × 4
+ * → REVIEW(패드가 네 장을 다 골라 둔 채 "출력하기" 또는 엄지 업) → SEND_PHOTO → PRINT_DONE → IDLE.
  *
- * 1단계에서는 웃음 인식이 없으니 무작위 미션에서 SMILE은 고르지 않는다(missionMode로 고정하면 고를 수 있음).
+ * 미션은 최근 RESULT의 참여자 수로 혼자·둘이·여럿이 묶음을 정해 그 안에서 무작위로 고르고, 한 판 안에서는 되도록 겹치지 않게 한다.
+ * 웃음 인식이 아직 없어 SMILE은 무작위로 고르지 않는다(missionMode로 고정하면 고를 수 있음).
  */
 class MockBoothLink(
     private val scope: CoroutineScope,
@@ -59,7 +66,15 @@ class MockBoothLink(
     private var jobId = 0
     private val window = ArrayDeque<Boolean>()
     private val palmWindow = ArrayDeque<Boolean>()
+    /** 최근 RESULT의 참여자 수. 미션을 고를 때 가장 많이 나온 값을 쓴다(한두 프레임 튀는 값 무시). */
+    private val peopleWindow = ArrayDeque<Int>()
     private var timer: Job? = null
+    private var cut = 0
+    private val usedMissions = mutableSetOf<Mission>()
+    /** 미션 시간 초과가 이전 미션에 걸리지 않게 미션마다 늘린다. */
+    private var missionToken = 0
+    /** 패드가 완료(QR) 화면에 있다(RESULT가 다시 올 때까지). 이때 확인 키는 패드의 "완료"일 뿐 새 판을 시작하지 않는다. */
+    private var padOnDone = false
 
     /** 지금 흉내 내는 ESP32 상태(디버그 표시용). */
     val mockState: BoothState get() = state
@@ -83,16 +98,36 @@ class MockBoothLink(
         enterIdle()
     }
 
+    /**
+     * 리모컨 키를 누른 것처럼 처리한다. 키는 패드로 넘기고, ESP32가 직접 하는 두 가지만 여기서 한다:
+     * 대기 화면의 확인 = 자리 안내(프레임 고르기)로, 미션 중의 다음 = 미션을 건너뛰고 3·2·1.
+     */
+    suspend fun simulateKey(code: Int) = mutex.withLock {
+        if (_linkState.value != LinkState.CONNECTED) return@withLock
+        emit(BoothCommand.Key(code))
+        when {
+            code == Protocol.KEY_OK && state == BoothState.IDLE && !padOnDone -> enterGuide()
+            code == Protocol.KEY_NEXT && state == BoothState.MISSION -> startCountdown()
+        }
+    }
+
     override suspend fun sendConfig(config: BoothConfig) {
-        mutex.withLock { this.config = config }
+        mutex.withLock {
+            this.config = config
+            // 미션 화면에서 설정을 받으면 바뀐 설정(고정 미션, 인원수)으로 미션을 다시 고른다(운영자 "미션 다시 뽑기").
+            if (state == BoothState.MISSION) startMission()
+        }
         emit(BoothCommand.ConfigAck(config))
     }
 
     override suspend fun sendResult(packet: ResultPacket) = mutex.withLock {
         if (_linkState.value != LinkState.CONNECTED) return@withLock
+        padOnDone = false
+        peopleWindow.addLast(packet.people)
+        while (peopleWindow.size > PEOPLE_WINDOW) peopleWindow.removeFirst()
         when (state) {
             BoothState.GUIDE -> {
-                if (!config.guideOn || hold(window, pass(packet.guide == Guide.OK.code))) startMission()
+                if (!config.guideOn || hold(window, pass(packet.guide == Guide.OK.code))) startRound()
             }
             BoothState.MISSION -> {
                 if (hold(window, pass(packet.missionId == mission.id && packet.match))) startCountdown()
@@ -102,7 +137,8 @@ class MockBoothLink(
                 val palm = hold(palmWindow, !autoPass() && packet.gesture == Gesture.OPEN_PALM.code)
                 when {
                     thumb -> startPrinting()
-                    palm -> startMission()
+                    // 처음부터 다시 찍는다(여러 컷 모드에서는 패드가 고르는 동안 손바닥을 보내지 않는다).
+                    palm -> startRound()
                 }
             }
             else -> Unit
@@ -123,9 +159,14 @@ class MockBoothLink(
         emit(BoothCommand.PhotoResult(jobId, result))
         if (result == PhotoResultCode.OK) {
             schedule {
-                delay(timing.printMs)
+                // 실제 ESP32처럼 프린터로 넘긴 줄 수를 5%마다 알린다.
+                for (percent in 5..100 step 5) {
+                    delay(timing.printMs / 20)
+                    emit(BoothCommand.PrintProgress(jobId, percent))
+                }
                 mutex.withLock {
                     state = BoothState.DONE
+                    padOnDone = true
                     emit(BoothCommand.PrintDone(jobId))
                     emit(BoothCommand.State(BoothState.DONE))
                 }
@@ -147,12 +188,24 @@ class MockBoothLink(
             mutex.withLock {
                 if (state == BoothState.IDLE) {
                     emit(BoothCommand.Distance(80))
-                    state = BoothState.GUIDE
-                    window.clear()
-                    emit(BoothCommand.State(BoothState.GUIDE))
+                    enterGuide()
                 }
             }
         }
+    }
+
+    private suspend fun enterGuide() {
+        state = BoothState.GUIDE
+        window.clear()
+        emit(BoothCommand.State(BoothState.GUIDE))
+    }
+
+    /** 한 판을 첫 컷부터 시작한다. */
+    private suspend fun startRound() {
+        cut = 1
+        usedMissions.clear()
+        emit(BoothCommand.Cut(cut, timing.cuts))
+        startMission()
     }
 
     private suspend fun startMission() {
@@ -162,6 +215,11 @@ class MockBoothLink(
         palmWindow.clear()
         emit(BoothCommand.Mission(mission.id))
         emit(BoothCommand.State(BoothState.MISSION))
+        val token = ++missionToken
+        schedule {
+            delay(timing.missionTimeoutMs)
+            mutex.withLock { if (state == BoothState.MISSION && missionToken == token) startCountdown() }
+        }
     }
 
     private suspend fun startCountdown() {
@@ -176,12 +234,24 @@ class MockBoothLink(
                 state = BoothState.CAPTURE
                 emit(BoothCommand.Capture)
             }
-            // 패드가 사진을 찍고 REVIEW 화면으로 넘어갈 시간을 준다.
-            delay(timing.captureToReviewMs)
-            mutex.withLock {
-                state = BoothState.REVIEW
-                window.clear()
-                palmWindow.clear()
+            if (cut < timing.cuts) {
+                // 패드가 사진을 찍을 시간을 주고 다음 컷으로.
+                delay(timing.betweenCutsMs)
+                mutex.withLock {
+                    if (state == BoothState.CAPTURE) {
+                        cut++
+                        emit(BoothCommand.Cut(cut, timing.cuts))
+                        startMission()
+                    }
+                }
+            } else {
+                // 패드가 마지막 사진을 찍고 REVIEW(고르기) 화면으로 넘어갈 시간을 준다.
+                delay(timing.captureToReviewMs)
+                mutex.withLock {
+                    state = BoothState.REVIEW
+                    window.clear()
+                    palmWindow.clear()
+                }
             }
         }
     }
@@ -193,11 +263,23 @@ class MockBoothLink(
         emit(BoothCommand.SendPhoto(jobId))
     }
 
+    /**
+     * 고정 미션이 없으면 최근 인원수로 혼자·둘이·여럿이 묶음을 정하고 그 안에서 무작위로 고른다.
+     * 한 판 안에서 이미 낸 미션은 묶음을 다 쓸 때까지 다시 내지 않는다.
+     */
     private fun pickMission(): Mission {
         Mission.fromId(config.missionMode)?.let { return it }
-        val candidates = listOf(Mission.MANSE, Mission.VICTORY)
-        return candidates[random.nextInt(candidates.size)]
+        val pool = Mission.randomPool(recentPeople())
+        val fresh = pool.filter { it !in usedMissions }.ifEmpty {
+            usedMissions.removeAll(pool.toSet())
+            pool
+        }
+        return fresh[random.nextInt(fresh.size)].also { usedMissions += it }
     }
+
+    /** 최근 창에서 가장 많이 나온 인원수. 같으면 큰 쪽. */
+    private fun recentPeople(): Int =
+        peopleWindow.groupingBy { it }.eachCount().maxWithOrNull(compareBy({ it.value }, { it.key }))?.key ?: 0
 
     /** "최근 N개 중 K개" 규칙. holdRule이 꺼져 있으면 첫 성공에 바로 진행. */
     private fun hold(w: ArrayDeque<Boolean>, ok: Boolean): Boolean {
@@ -215,4 +297,9 @@ class MockBoothLink(
     }
 
     private suspend fun emit(c: BoothCommand) = _commands.emit(c)
+
+    private companion object {
+        /** RESULT 10Hz 기준 1초. */
+        const val PEOPLE_WINDOW = 10
+    }
 }

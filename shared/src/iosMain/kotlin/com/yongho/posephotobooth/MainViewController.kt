@@ -4,6 +4,7 @@ import androidx.compose.ui.viewinterop.UIKitInteropProperties
 import androidx.compose.ui.viewinterop.UIKitView
 import androidx.compose.ui.window.ComposeUIViewController
 import com.yongho.posephotobooth.booth.BoothDeps
+import com.yongho.posephotobooth.vision.TimelapseRecorder
 import com.yongho.posephotobooth.vision.VisionEngine
 import platform.UIKit.UIView
 import platform.UIKit.UIViewController
@@ -16,6 +17,7 @@ fun MainViewController(
     vision: VisionEngine,
     capturer: IosPhotoCapturer,
     decoder: IosPhotoDecoder,
+    timelapse: TimelapseRecorder,
     previewView: UIView,
 ): UIViewController {
     val storage = IosStorage()
@@ -24,6 +26,7 @@ fun MainViewController(
         capturer = IosPhotoCapturerAdapter(capturer),
         decoder = IosPhotoDecoderAdapter(decoder),
         storage = storage,
+        timelapse = timelapse,
     )
     val controller = ComposeUIViewController {
         App(deps) { modifier ->

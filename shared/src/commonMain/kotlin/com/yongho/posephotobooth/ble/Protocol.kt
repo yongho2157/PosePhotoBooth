@@ -3,9 +3,14 @@ package com.yongho.posephotobooth.ble
 import com.yongho.posephotobooth.model.BoothConfig
 import com.yongho.posephotobooth.model.BoothState
 
-/** BLE 통신 규약 v0.1. 여러 바이트 숫자는 리틀 엔디언. */
+/**
+ * BLE 통신 규약 v0.3. 여러 바이트 숫자는 리틀 엔디언.
+ * v0.2: PRINT_PROGRESS. v0.3: 인원별 미션(id 5~23), RESULT people = 참여자 수, CONFIG missionMode 0~255.
+ * v0.4: CUT(8컷 촬영). CUT을 안 보내는 펌웨어면 패드는 예전처럼 한 장 모드로 동작한다.
+ * v0.5: KEY(리모컨 키). 프레임·사진·필터 고르기와 완료를 리모컨으로도 한다.
+ */
 object Protocol {
-    const val VERSION = "0.1"
+    const val VERSION = "0.5"
     const val DEVICE_NAME = "POSEBOOTH-9"
 
     const val SERVICE_UUID = "7dcf431a-8d39-4953-81bd-9b8bf1b34a6e"
@@ -30,6 +35,23 @@ object Protocol {
     const val CMD_DISTANCE = 0x08
     const val CMD_RESET = 0x09
     const val CMD_CONFIG_ACK = 0x0A
+
+    /** v0.2. ESP32가 프린터로 넘긴 줄 수 비율(0~100). 이 명령을 모르는 v0.1 앱은 Unknown으로 무시한다. */
+    const val CMD_PRINT_PROGRESS = 0x0B
+
+    /** v0.4. 컷마다 MISSION보다 먼저 보낸다: [0x0C, 지금 컷(1부터), 전체 컷 수]. */
+    const val CMD_CUT = 0x0C
+
+    /** v0.5. 리모컨 키를 눌렀다: [0x0D, 키]. 화면마다 뜻이 다르고(BoothViewModel.onRemoteKey), 이 명령을 모르는 앱은 무시한다. */
+    const val CMD_KEY = 0x0D
+
+    const val KEY_PREV = 1
+    const val KEY_NEXT = 2
+    const val KEY_OK = 3
+    const val KEY_BACK = 4
+
+    /** 숫자 키 0~9는 KEY_DIGIT_0 + 숫자. */
+    const val KEY_DIGIT_0 = 0x10
 
     const val PHOTO_START = 0x01
     const val PHOTO_DATA = 0x02
@@ -86,6 +108,17 @@ object Protocol {
             } else {
                 null
             }
+            CMD_PRINT_PROGRESS -> if (bytes.size >= 3) {
+                BoothCommand.PrintProgress(bytes.u8(1), bytes.u8(2).coerceAtMost(100))
+            } else {
+                null
+            }
+            CMD_CUT -> if (bytes.size >= 3 && bytes.u8(1) >= 1 && bytes.u8(2) >= bytes.u8(1)) {
+                BoothCommand.Cut(bytes.u8(1), bytes.u8(2))
+            } else {
+                null
+            }
+            CMD_KEY -> arg(1)?.let { BoothCommand.Key(it) }
             else -> null
         } ?: BoothCommand.Unknown(bytes)
     }
@@ -105,6 +138,10 @@ object Protocol {
         }
         BoothCommand.Reset -> byteArrayOf(CMD_RESET.toByte())
         is BoothCommand.ConfigAck -> byteArrayOf(CMD_CONFIG_ACK.toByte()) + encodeConfig(c.config)
+        is BoothCommand.PrintProgress ->
+            byteArrayOf(CMD_PRINT_PROGRESS.toByte(), c.jobId.toByte(), c.percent.coerceIn(0, 100).toByte())
+        is BoothCommand.Cut -> byteArrayOf(CMD_CUT.toByte(), c.index.toByte(), c.total.toByte())
+        is BoothCommand.Key -> byteArrayOf(CMD_KEY.toByte(), c.code.toByte())
         is BoothCommand.Unknown -> c.bytes
     }
 
@@ -114,7 +151,7 @@ object Protocol {
         (if (c.holdRule) 1 else 0).toByte(),
         (if (c.guideOn) 1 else 0).toByte(),
         (if (c.ledOn) 1 else 0).toByte(),
-        c.missionMode.coerceIn(0, 4).toByte(),
+        c.missionMode.coerceIn(0, 255).toByte(),
         c.windowN.coerceIn(1, 255).toByte(),
         c.needK.coerceIn(1, 255).toByte(),
     )
@@ -230,6 +267,13 @@ sealed class BoothCommand {
     data class Distance(val cm: Int) : BoothCommand()
     data object Reset : BoothCommand()
     data class ConfigAck(val config: BoothConfig) : BoothCommand()
+    data class PrintProgress(val jobId: Int, val percent: Int) : BoothCommand()
+
+    /** 몇 번째 컷인지(1부터)와 한 판의 전체 컷 수. */
+    data class Cut(val index: Int, val total: Int) : BoothCommand()
+
+    /** 리모컨 키(Protocol.KEY_*). */
+    data class Key(val code: Int) : BoothCommand()
     class Unknown(val bytes: ByteArray) : BoothCommand() {
         override fun toString(): String = "Unknown(${bytes.toHex()})"
     }

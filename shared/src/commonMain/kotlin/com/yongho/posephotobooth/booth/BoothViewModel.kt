@@ -11,7 +11,8 @@ import com.yongho.posephotobooth.ble.MockBoothLink
 import com.yongho.posephotobooth.ble.Protocol
 import com.yongho.posephotobooth.ble.ResultPacket
 import com.yongho.posephotobooth.cloud.CloudUploader
-import com.yongho.posephotobooth.cloud.NoopCloudUploader
+import com.yongho.posephotobooth.cloud.SupabaseUploader
+import com.yongho.posephotobooth.cloud.UploadFile
 import com.yongho.posephotobooth.log.CsvExperimentLogger
 import com.yongho.posephotobooth.log.LogEvent
 import com.yongho.posephotobooth.log.LogEventType
@@ -24,19 +25,30 @@ import com.yongho.posephotobooth.model.GestureResult
 import com.yongho.posephotobooth.model.Guide
 import com.yongho.posephotobooth.model.Judgement
 import com.yongho.posephotobooth.model.Mission
+import com.yongho.posephotobooth.model.PhotoFilter
 import com.yongho.posephotobooth.model.ReviewDecision
 import com.yongho.posephotobooth.model.RgbaImage
+import com.yongho.posephotobooth.model.StripFrame
 import com.yongho.posephotobooth.model.VisionFrame
 import com.yongho.posephotobooth.photo.Bmp
 import com.yongho.posephotobooth.photo.PrintImage
 import com.yongho.posephotobooth.photo.PrintImageEncoder
+import com.yongho.posephotobooth.photo.ColorStripImage
+import com.yongho.posephotobooth.photo.StripLayout
+import com.yongho.posephotobooth.photo.boothDate
 import com.yongho.posephotobooth.platform.AppStorage
 import com.yongho.posephotobooth.platform.SettingsStore
+import com.yongho.posephotobooth.resources.Res
 import com.yongho.posephotobooth.vision.MissionJudge
 import com.yongho.posephotobooth.vision.PhotoCapturer
 import com.yongho.posephotobooth.vision.PhotoDecoder
+import com.yongho.posephotobooth.vision.NoTimelapseRecorder
 import com.yongho.posephotobooth.vision.PositionGuide
+import com.yongho.posephotobooth.vision.participants
+import com.yongho.posephotobooth.vision.TimelapseOptions
+import com.yongho.posephotobooth.vision.TimelapseRecorder
 import com.yongho.posephotobooth.vision.VisionEngine
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -50,12 +62,17 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.io.buffered
+import kotlinx.io.files.Path
+import kotlinx.io.files.SystemFileSystem
+import kotlinx.io.readByteArray
 import org.jetbrains.compose.resources.decodeToImageBitmap
 import kotlin.math.roundToInt
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
+import kotlin.uuid.Uuid
 
 /** 플랫폼이 넘겨주는 구현들. */
 class BoothDeps(
@@ -63,8 +80,19 @@ class BoothDeps(
     val capturer: PhotoCapturer,
     val decoder: PhotoDecoder,
     val storage: AppStorage,
-    val cloud: CloudUploader = NoopCloudUploader,
+    /** null이면 설정 화면의 Supabase로 올린다. 테스트에서 바꿔 끼운다. */
+    val cloud: CloudUploader? = null,
+    val timelapse: TimelapseRecorder = NoTimelapseRecorder,
 )
+
+/** QR(사진·타임랩스 받기) 준비 상태. */
+enum class ShareState {
+    /** 올리지 않음(설정이 비었거나 아직 출력 전). */
+    OFF,
+    UPLOADING,
+    READY,
+    FAILED,
+}
 
 /** 찍은 사진과 출력 이미지. 미리보기는 백그라운드에서 미리 만들어 둔다. */
 class PhotoBundle(
@@ -74,6 +102,12 @@ class PhotoBundle(
     val colorPreview: ImageBitmap?,
     val printPreview: ImageBitmap?,
 )
+
+/** 직접 넣은 PNG 프레임(StripFrame.OVERLAY). image는 QR 이미지에, bitmap은 화면에 쓴다. */
+class FrameOverlay(val image: RgbaImage, val bitmap: ImageBitmap)
+
+/** 고른 사진으로 만든 네컷 스트립(출력 이미지와 미리보기). picked는 만들 때의 선택이다. */
+class StripBundle(val picked: List<Int>, val print: PrintImage, val preview: ImageBitmap?)
 
 enum class TrialMark(val label: String) { START("start"), SUCCESS("success"), FAIL("fail") }
 
@@ -93,6 +127,10 @@ data class BoothUiState(
     val mockMode: Boolean = true,
     val photo: PhotoBundle? = null,
     val printProgress: Float = 0f,
+    /** ESP32가 사진을 다 받았으면 true. 출력 화면이 "보내는 중"에서 "인쇄 중"으로 바뀐다. */
+    val photoSent: Boolean = false,
+    /** ESP32가 PRINT_PROGRESS로 알려준 인쇄 진행(0~1). v0.1 펌웨어처럼 알려주지 않으면 null. */
+    val paperProgress: Float? = null,
     val lastCommand: String = "",
     val photoSpeed: String = "",
     val fps: Float = 0f,
@@ -103,7 +141,43 @@ data class BoothUiState(
     val trialNo: Int = 0,
     val sessionId: String = "",
     val logFile: String? = null,
-)
+    /** 마지막으로 만든 타임랩스 MP4 경로. 다음 촬영을 시작하면 지운다. */
+    val timelapsePath: String? = null,
+    val share: ShareState = ShareState.OFF,
+    /** QR에 넣을 다운로드 페이지 주소. 다 올렸을 때만 있다. */
+    val downloadUrl: String? = null,
+    /** 지금 컷(1부터)과 한 판의 전체 컷 수. ESP32가 CUT을 안 보내면 한 장 모드(1)다. */
+    val cut: Int = 0,
+    val totalCuts: Int = 1,
+    /** 여러 컷 모드에서 이번 판에 찍은 사진들(컷 순서). */
+    val shots: List<PhotoBundle> = emptyList(),
+    /** 여러 컷 모드의 REVIEW에서 고르는 중인 사진. */
+    val selection: ShotSelection? = null,
+    /** 다 고르면 만드는 네컷 스트립. */
+    val strip: StripBundle? = null,
+    /**
+     * 촬영 전 프레임 고르기를 마쳤는가. ESP32가 GUIDE로 넘어온 뒤 이 값이 true가 될 때까지 패드는 프레임 고르기 화면을 보여 주고
+     * 자리 안내 결과를 보내지 않는다(그래서 ESP32가 촬영을 시작하지 않는다).
+     */
+    val frameConfirmed: Boolean = false,
+    /** 프레임 고르기 남은 시간(초). 0이 되면 지금 프레임으로 넘어간다. */
+    val frameSecondsLeft: Int = 0,
+    /** 사진을 다 고른 뒤의 필터 고르기 화면인가. */
+    val filterStep: Boolean = false,
+    /** 컬러 네컷에 입힐 필터. */
+    val filter: PhotoFilter = PhotoFilter.ORIGINAL,
+    /**
+     * 사진 고르기 화면에서 리모컨이 가리키는 자리. 0부터는 사진, shots.size는 "다음" 버튼이다.
+     * 리모컨을 쓰기 전에는 null이라 터치로만 쓰는 손님에게는 보이지 않는다.
+     */
+    val cursor: Int? = null,
+) {
+    /** 지금 프레임 고르기 화면을 보여 줄 때다. */
+    val choosingFrame: Boolean get() = state == BoothState.GUIDE && !frameConfirmed
+
+    /** 여러 컷(지금은 4컷)을 찍어 네컷 스트립으로 뽑는 모드. 네 장보다 많이 찍으면 네 장을 고른다. */
+    val multiCut: Boolean get() = totalCuts > 1
+}
 
 /**
  * 진행은 ESP32가 정한다. 이 클래스는 ESP32 명령을 받아 화면 상태를 바꾸고,
@@ -133,8 +207,10 @@ class BoothViewModel(
 
     private var link: BoothLink? = null
     private var linkJob: Job? = null
-    private var doneTimeout: Job? = null
+    /** 완료(QR) 화면을 띄워 둔 동안 ESP32가 넘어간 상태. "완료"를 누르면 따라간다. */
+    private var stateAfterDone: BoothState? = null
     private var sendingPhoto = false
+    private var printJobId: Int? = null
     private var seq = 0
     private val holdWindow = ArrayDeque<Boolean>()
     private var lastLoggedResult: ResultPacket? = null
@@ -142,12 +218,34 @@ class BoothViewModel(
     private val frameTimes = ArrayDeque<TimeMark>()
     private var captureAt: TimeMark? = null
     private var photoPending = false
+    /** 진행 중인 판의 QR id. 첫 미션에서 만들고 출력을 시작하거나 처음 화면으로 돌아가면 지운다. */
+    private var shareId: String? = null
+    private var timelapseCount = 0
+    private val uploader: CloudUploader by lazy { deps.cloud ?: SupabaseUploader({ _settings.value.cloud }) }
+
+    /** PNG 프레임. 파일이 없으면 null이고, 그때 PNG 프레임 설정은 컬러드로 그린다. */
+    private val _frameOverlay = MutableStateFlow<FrameOverlay?>(null)
+    val frameOverlay: StateFlow<FrameOverlay?> = _frameOverlay.asStateFlow()
+
+    /** 고르기 화면에서 "출력하기"를 눌렀다. ESP32에 엄지 업을 보내 출력을 시작하게 한다. */
+    private var printRequested = false
+
+    /** 자리 안내 화면에서 리모컨 확인을 눌렀다. ESP32가 촬영을 시작할 때까지 자리가 맞는 것으로 보낸다. */
+    private var guideSkip = false
+
+    /** 한 장 모드의 REVIEW에서 리모컨으로 고른 손동작(확인 = 엄지 업, 뒤로 = 손바닥). */
+    private var remoteGesture: Gesture? = null
+
+    /** 프레임 고르기 화면에서 지난 tick 수(100ms 단위). */
+    private var frameTicks = 0
+    private var stripJob: Job? = null
 
     init {
         log(LogEventType.SESSION_START, extra = "protocol=${Protocol.VERSION}")
         deps.vision.start(currentModes()) { _frame.value = it }
         viewModelScope.launch { _frame.collect { onFrame() } }
         switchLink(_settings.value.mockMode)
+        loadFrameOverlay()
         viewModelScope.launch {
             while (isActive) {
                 delay(RESULT_INTERVAL_MS)
@@ -157,6 +255,7 @@ class BoothViewModel(
     }
 
     override fun onCleared() {
+        if (shareId != null) deps.timelapse.cancel()
         deps.vision.stop()
     }
 
@@ -194,10 +293,17 @@ class BoothViewModel(
     private fun handle(cmd: BoothCommand) {
         _ui.update { it.copy(lastCommand = cmd.toString()) }
         when (cmd) {
-            is BoothCommand.State -> enterState(cmd.state)
+            // 완료(QR) 화면은 손님이 "완료"를 누를 때까지 둔다. 그사이 ESP32가 넘어간 상태는 기억했다가 그때 따라간다.
+            is BoothCommand.State -> if (_ui.value.state == BoothState.DONE && cmd.state != BoothState.ERROR) {
+                stateAfterDone = cmd.state
+            } else {
+                enterState(cmd.state)
+            }
             is BoothCommand.Mission -> {
                 val mission = Mission.fromId(cmd.missionId)
-                _ui.update { it.copy(mission = mission) }
+                // 미션 화면에서 미션이 바뀌면(다시 뽑기) 이전 미션의 유지 기록을 버린다.
+                holdWindow.clear()
+                _ui.update { it.copy(mission = mission, holdProgress = 0f, judgement = Judgement.NOT_EVALUATED) }
                 log(LogEventType.MISSION, extra = "mission=${cmd.missionId}")
                 enterState(BoothState.MISSION)
                 updateVisionModes()
@@ -218,6 +324,24 @@ class BoothViewModel(
             is BoothCommand.Distance -> _ui.update { it.copy(distanceCm = cmd.cm) }
             BoothCommand.Reset -> enterState(BoothState.IDLE)
             is BoothCommand.ConfigAck -> _ui.update { it.copy(configAck = cmd.config == _settings.value.config) }
+            is BoothCommand.Cut -> {
+                // 첫 컷이면 새 판이다. 앞 판의 사진과 선택을 버린다.
+                _ui.update {
+                    it.copy(
+                        cut = cmd.index,
+                        totalCuts = cmd.total,
+                        shots = if (cmd.index <= 1) emptyList() else it.shots,
+                        selection = null,
+                        strip = null,
+                    )
+                }
+                log(LogEventType.CUT, extra = "cut=${cmd.index}/${cmd.total}")
+            }
+            is BoothCommand.PrintProgress -> if (_ui.value.state == BoothState.PRINTING && cmd.jobId == printJobId) {
+                // 인쇄를 시작했다면 사진은 이미 다 받은 것이다.
+                _ui.update { it.copy(photoSent = true, paperProgress = cmd.percent / 100f) }
+            }
+            is BoothCommand.Key -> onRemoteKey(cmd.code)
             is BoothCommand.Unknown -> Unit
         }
     }
@@ -235,19 +359,165 @@ class BoothViewModel(
                 countdown = if (next == BoothState.COUNTDOWN) it.countdown else null,
                 photo = if (dropPhoto) null else it.photo,
                 printProgress = if (next == BoothState.PRINTING) 0f else it.printProgress,
+                photoSent = if (next == BoothState.PRINTING) false else it.photoSent,
+                paperProgress = if (next == BoothState.PRINTING) null else it.paperProgress,
                 holdProgress = 0f,
+                cut = if (next == BoothState.IDLE) 0 else it.cut,
+                totalCuts = if (next == BoothState.IDLE) 1 else it.totalCuts,
+                shots = if (next == BoothState.IDLE) emptyList() else it.shots,
+                selection = when {
+                    next == BoothState.IDLE -> null
+                    next == BoothState.REVIEW && it.multiCut -> ShotSelection(it.shots.size)
+                    else -> it.selection
+                },
+                strip = if (next == BoothState.IDLE || next == BoothState.REVIEW) null else it.strip,
+                frameConfirmed = if (next == BoothState.IDLE) false else it.frameConfirmed,
+                frameSecondsLeft = if (next == BoothState.GUIDE && !it.frameConfirmed) FRAME_STEP_SECONDS else it.frameSecondsLeft,
+                filterStep = if (next == BoothState.IDLE || next == BoothState.REVIEW) false else it.filterStep,
+                filter = if (next == BoothState.IDLE || next == BoothState.REVIEW) PhotoFilter.ORIGINAL else it.filter,
+                cursor = null,
             )
+        }
+        if (next == BoothState.GUIDE) frameTicks = 0
+        printRequested = false
+        guideSkip = false
+        remoteGesture = null
+        if (next == BoothState.REVIEW && _ui.value.multiCut) {
+            // 고를 것이 없으면(찍은 사진이 네 장 이하) 찍은 순서대로 다 골라 두고 바로 "출력하기"를 보여준다.
+            // 카메라 없이 흐름을 시험할 때도 앞에서부터 네 장을 바로 고른다.
+            val nothingToPick = _ui.value.shots.size <= ShotSelection.NEED
+            if (nothingToPick || (_settings.value.mockMode && _settings.value.mockAutoPass)) {
+                var s = _ui.value.selection ?: ShotSelection(0)
+                repeat(s.need) { s = s.toggle(it) }
+                updateSelection(s)
+            }
         }
         holdWindow.clear()
         updateVisionModes()
         log(LogEventType.STATE, extra = "from=${prev.name}")
+        updateSession(next)
+        if (next == BoothState.DONE) stateAfterDone = null
+    }
 
-        doneTimeout?.cancel()
-        if (next == BoothState.DONE) {
-            // ESP32가 IDLE을 보내지 않을 때를 대비한 안전장치.
-            doneTimeout = viewModelScope.launch {
-                delay(DONE_TIMEOUT_MS)
-                enterState(BoothState.IDLE)
+    /** 완료 화면에서 "완료"를 눌렀다. 처음 화면으로 돌아가고, 그사이 ESP32가 자리 안내 등으로 넘어갔으면 따라간다. */
+    fun finishDone() {
+        if (_ui.value.state != BoothState.DONE) return
+        val esp32 = stateAfterDone
+        enterState(BoothState.IDLE)
+        if (esp32 != null && esp32 != BoothState.IDLE && esp32 != BoothState.DONE) enterState(esp32)
+    }
+
+    // ---- 촬영 한 판: 타임랩스와 QR ----
+
+    /**
+     * 첫 미션부터 출력 시작까지가 한 판이다. 다시 찍기(REVIEW → MISSION)는 같은 판에 이어 담는다.
+     * 출력을 시작하면 타임랩스를 마무리하고 사진과 함께 올린다. 출력 전에 처음 화면으로 돌아가면 버린다.
+     */
+    private fun updateSession(next: BoothState) {
+        when {
+            next == BoothState.MISSION && shareId == null -> startSession()
+            next == BoothState.PRINTING && shareId != null -> finishSession()
+            next == BoothState.IDLE && shareId != null -> {
+                shareId = null
+                deps.timelapse.cancel()
+            }
+        }
+    }
+
+    private fun startSession() {
+        // QR 주소에 들어가는 id. 남의 사진을 짐작해서 열 수 없게 무작위 128비트를 쓴다.
+        shareId = Uuid.random().toHexString()
+        timelapseCount++
+        val dir = Path(deps.storage.documentsDir, "timelapse")
+        runCatching { SystemFileSystem.createDirectories(dir) }
+        val path = Path(dir, "posebooth_${sessionId}_$timelapseCount.mp4").toString()
+        _ui.update { it.copy(timelapsePath = null, share = ShareState.OFF, downloadUrl = null) }
+        deps.timelapse.start(path, TimelapseOptions(mirror = _settings.value.encode.mirror))
+    }
+
+    private fun finishSession() {
+        val id = shareId ?: return
+        shareId = null
+        val ui = _ui.value
+        val mirror = _settings.value.encode.mirror
+        val started = TimeSource.Monotonic.markNow()
+        val video = CompletableDeferred<String?>()
+        deps.timelapse.finish { video.complete(it) }
+        viewModelScope.launch {
+            val path = video.await()
+            _ui.update { it.copy(timelapsePath = path) }
+            val ms = started.elapsedNow().inWholeMilliseconds
+            log(LogEventType.TIMELAPSE, extra = "ok=${if (path != null) 1 else 0};finishMs=$ms;path=${path ?: ""}")
+            share(id, ui, mirror, path)
+        }
+    }
+
+    /**
+     * 올릴 컬러 사진. 여러 컷 모드는 고른 네 장을 인쇄와 같은 배치로 이어 붙인 네컷 한 장(strip.jpg),
+     * 한 장 모드는 photo.jpg다. 다운로드 페이지가 이 이름들을 읽는다. 무거운 일이라 workDispatcher에서 부른다.
+     * ui는 출력을 시작할 때의 상태다(올리는 동안 다음 판이 시작돼도 그 판의 사진을 쓴다).
+     */
+    private fun photosToShare(ui: BoothUiState, mirror: Boolean): List<Pair<String, ByteArray>> {
+        if (!ui.multiCut) return listOfNotNull(ui.photo?.jpeg?.let { "photo.jpg" to it })
+        val picked = ui.strip?.picked ?: ui.selection?.picked.orEmpty()
+        val sources = picked.mapNotNull { ui.shots.getOrNull(it)?.source }
+        if (sources.isEmpty()) return emptyList()
+        // 출력 스트립처럼 네 장이 안 되면 마지막 사진을 되풀이해 채운다.
+        val photos = List(StripLayout.CUTS) { i -> sources[minOf(i, sources.size - 1)] }
+        @OptIn(ExperimentalTime::class)
+        val caption = boothDate(Clock.System.now().toEpochMilliseconds())
+        val strip = ColorStripImage.compose(photos, caption, mirror, _settings.value.frame, _frameOverlay.value?.image, ui.filter)
+        return listOfNotNull(deps.decoder.encodeJpeg(strip, STRIP_JPEG_QUALITY)?.let { "strip.jpg" to it })
+    }
+
+    /** 인쇄하는 동안 사진과 타임랩스를 올린다. 설정이 비어 있으면 QR 없이 넘어간다. */
+    private suspend fun share(id: String, ui: BoothUiState, mirror: Boolean, videoPath: String?) {
+        val cloud = _settings.value.cloud
+        if (!cloud.isConfigured) return
+        _ui.update { it.copy(share = ShareState.UPLOADING) }
+        val started = TimeSource.Monotonic.markNow()
+        val photos = withContext(workDispatcher) { photosToShare(ui, mirror) }
+        if (photos.isEmpty()) {
+            _ui.update { it.copy(share = ShareState.FAILED) }
+            log(LogEventType.UPLOAD, extra = "ok=0;reason=no_photo")
+            return
+        }
+        val files = withContext(workDispatcher) {
+            buildList {
+                photos.forEach { (name, bytes) -> add(UploadFile(name, bytes, "image/jpeg")) }
+                videoPath?.let(::readFileOrNull)?.let { add(UploadFile("timelapse.mp4", it, "video/mp4")) }
+            }
+        }
+        val ok = withContext(workDispatcher) { uploader.upload(id, files) }
+        _ui.update {
+            it.copy(share = if (ok) ShareState.READY else ShareState.FAILED, downloadUrl = if (ok) cloud.downloadUrl(id) else null)
+        }
+        val ms = started.elapsedNow().inWholeMilliseconds
+        val bytes = files.sumOf { it.bytes.size }
+        log(
+            LogEventType.UPLOAD,
+            extra = "ok=${if (ok) 1 else 0};ms=$ms;files=${files.joinToString("+") { it.name }};bytes=$bytes;url=${cloud.downloadUrl(id)}",
+        )
+    }
+
+    private fun readFileOrNull(path: String): ByteArray? =
+        runCatching { SystemFileSystem.source(Path(path)).buffered().use { it.readByteArray() } }.getOrNull()
+
+    /**
+     * PNG 프레임을 읽는다. 문서 폴더의 frame.png가 먼저고(앱을 다시 빌드하지 않고 바꿀 수 있다),
+     * 없으면 앱에 넣은 composeResources/files/frame.png를 쓴다. 둘 다 없거나 못 읽으면 null.
+     */
+    private fun loadFrameOverlay() {
+        viewModelScope.launch {
+            _frameOverlay.value = withContext(workDispatcher) {
+                runCatching {
+                    val bytes = readFileOrNull(Path(deps.storage.documentsDir, FRAME_FILE).toString())
+                        ?: Res.readBytes("files/$FRAME_FILE")
+                    val bitmap = bytes.decodeToImageBitmap()
+                    val pixels = IntArray(bitmap.width * bitmap.height)
+                    bitmap.readPixels(pixels)
+                    FrameOverlay(RgbaImage(bitmap.width, bitmap.height, pixels), bitmap)
+                }.getOrNull()
             }
         }
     }
@@ -263,20 +533,25 @@ class BoothViewModel(
     }
 
     private suspend fun onCaptured(photo: CapturedPhoto?) {
+        val multi = _ui.value.multiCut
         if (photo == null) {
-            _ui.update { it.copy(message = "사진을 찍지 못했어요. 손바닥을 보이면 다시 찍어요.") }
+            val retry = if (multi) "다음 컷으로 넘어가요." else "손바닥을 보이면 다시 찍어요."
+            _ui.update { it.copy(message = "사진을 찍지 못했어요. $retry") }
         } else {
             val options = _settings.value.encode
-            val bundle = withContext(workDispatcher) { buildBundle(photo.jpeg, null, options) }
-            _ui.update { it.copy(photo = bundle) }
+            // 여러 컷 모드는 컷마다 출력 이미지를 만들지 않는다(고른 뒤 스트립으로 한 번 만든다).
+            val bundle = withContext(workDispatcher) { buildBundle(photo.jpeg, null, options, withPrint = !multi) }
+            _ui.update { it.copy(photo = bundle, shots = if (multi) it.shots + bundle else it.shots) }
         }
         photoPending = false
-        if (_ui.value.state == BoothState.CAPTURE) enterState(BoothState.REVIEW)
+        val ui = _ui.value
+        // 여러 컷 모드는 마지막 컷을 찍은 뒤에만 고르기(REVIEW)로 간다. 그 전에는 ESP32의 다음 CUT을 기다린다.
+        if (ui.state == BoothState.CAPTURE && (!multi || ui.cut >= ui.totalCuts)) enterState(BoothState.REVIEW)
     }
 
-    private fun buildBundle(jpeg: ByteArray, decoded: RgbaImage?, options: EncodeOptions): PhotoBundle {
+    private fun buildBundle(jpeg: ByteArray, decoded: RgbaImage?, options: EncodeOptions, withPrint: Boolean = true): PhotoBundle {
         val source = decoded ?: deps.decoder.decode(jpeg, DECODE_MAX_SIDE)
-        val print = source?.let { PrintImageEncoder.encode(it, options) }
+        val print = if (withPrint) source?.let { PrintImageEncoder.encode(it, options) } else null
         val color = source?.scaledDown(PREVIEW_MAX_SIDE)?.let { bitmapOrNull(it.pixels, it.width, it.height) }
         val printPreview = print?.let { bitmapOrNull(it.toArgb(), it.width, it.height) }
         return PhotoBundle(jpeg, source, print, color, printPreview)
@@ -287,7 +562,9 @@ class BoothViewModel(
         runCatching { Bmp.encode(argb, width, height).decodeToImageBitmap() }.getOrNull()
 
     private fun reencode() {
+        _ui.value.selection?.let { if (it.complete) composeStrip(it) }
         val current = _ui.value.photo ?: return
+        if (_ui.value.multiCut) return
         val options = _settings.value.encode
         viewModelScope.launch {
             val bundle = withContext(workDispatcher) { buildBundle(current.jpeg, current.source, options) }
@@ -295,12 +572,198 @@ class BoothViewModel(
         }
     }
 
+    // ---- 사진 고르기(여러 컷 모드, 터치) ----
+
+    /** 고르기 화면에서 사진을 눌렀다. 안 고른 사진이면 고르고, 고른 사진이면 뺀다. */
+    fun togglePhoto(index: Int) {
+        val ui = _ui.value
+        if (ui.state != BoothState.REVIEW || !ui.multiCut) return
+        val sel = ui.selection ?: return
+        val next = sel.toggle(index)
+        if (next == sel) return
+        updateSelection(next)
+        log(LogEventType.SELECT, extra = "touch=${index + 1};picked=${next.picked.joinToString("+") { "${it + 1}" }}")
+    }
+
+    /** 고른 사진을 모두 뺀다("다시 고르기"). */
+    /** 프레임 고르기 화면에서 "다음"을 눌렀다(또는 시간이 다 됐다). 이제 자리 안내로 넘어간다. */
+    fun confirmFrame() {
+        if (!_ui.value.choosingFrame) return
+        _ui.update { it.copy(frameConfirmed = true, frameSecondsLeft = 0) }
+        holdWindow.clear()
+        log(LogEventType.SELECT, extra = "frame=${_settings.value.frame.name}")
+    }
+
+    /** 사진을 다 고르고 "다음"을 눌렀다. 필터 고르기로 넘어간다. */
+    fun goToFilter() {
+        val ui = _ui.value
+        if (ui.state != BoothState.REVIEW || ui.selection?.complete != true) return
+        _ui.update { it.copy(filterStep = true) }
+    }
+
+    /** 필터 고르기에서 사진 고르기로 돌아간다. */
+    fun backToSelect() {
+        if (_ui.value.state != BoothState.REVIEW) return
+        printRequested = false
+        _ui.update { it.copy(filterStep = false) }
+    }
+
+    fun selectFilter(filter: PhotoFilter) {
+        val ui = _ui.value
+        if (ui.state != BoothState.REVIEW || !ui.filterStep || ui.filter == filter) return
+        _ui.update { it.copy(filter = filter) }
+        log(LogEventType.SELECT, extra = "filter=${filter.name}")
+    }
+
+    fun clearSelection() {
+        val sel = _ui.value.selection ?: return
+        if (_ui.value.state == BoothState.REVIEW && sel.picked.isNotEmpty()) updateSelection(sel.clear())
+    }
+
+    /**
+     * "출력하기"를 눌렀다. 다 골라서 스트립이 준비됐을 때만 받는다.
+     * ESP32 펌웨어는 REVIEW에서 엄지 업 N/K로 출력을 시작하므로, 이후 RESULT의 손동작을 엄지 업으로 보낸다.
+     */
+    fun confirmPrint() {
+        val ui = _ui.value
+        if (ui.state != BoothState.REVIEW || ui.selection?.complete != true || ui.strip == null) return
+        printRequested = true
+        log(LogEventType.SELECT, extra = "print;picked=${ui.selection.picked.joinToString("+") { "${it + 1}" }}")
+    }
+
+    /**
+     * 고르기 화면에서 ESP32로 보낼 손동작. 다 고르기 전에는 아무것도 안 보낸다(출력이나 다시 찍기가 시작되지 않게).
+     * 다 고른 뒤에는 "출력하기"를 눌렀거나 필터 고르기 화면에서 실제로 엄지 업을 들었을 때만 엄지 업을 보낸다.
+     */
+    private fun selectGestureForEsp32(seen: Gesture): Gesture {
+        val ui = _ui.value
+        if (ui.selection?.complete != true || ui.strip == null) return Gesture.NONE
+        // 엄지 업은 필터 고르기 화면에서만 받는다(사진을 고르다가 필터를 건너뛰고 출력되지 않게).
+        return if (printRequested || (ui.filterStep && seen == Gesture.THUMB_UP)) Gesture.THUMB_UP else Gesture.NONE
+    }
+
+    // ---- 리모컨 ----
+
+    /**
+     * 리모컨 키를 지금 화면의 터치 동작으로 바꾼다. 이전·다음으로 옮기고 확인으로 고르며, 화면에 맞는 동작이 없으면 무시한다.
+     * 대기 화면의 확인(자리 안내로)과 미션 중의 다음(바로 3·2·1)은 ESP32가 직접 한다.
+     */
+    private fun onRemoteKey(code: Int) {
+        val ui = _ui.value
+        when {
+            ui.choosingFrame -> when (code) {
+                Protocol.KEY_PREV -> stepFrame(-1)
+                Protocol.KEY_NEXT -> stepFrame(1)
+                Protocol.KEY_OK -> confirmFrame()
+            }
+            // 자리 안내: 자리가 안 맞아도 바로 찍는다(포즈 인식이 잘 안 될 때).
+            ui.state == BoothState.GUIDE -> if (code == Protocol.KEY_OK) guideSkip = true
+            ui.state == BoothState.REVIEW && !ui.multiCut -> when (code) {
+                Protocol.KEY_OK -> remoteGesture = Gesture.THUMB_UP
+                Protocol.KEY_BACK -> remoteGesture = Gesture.OPEN_PALM
+            }
+            ui.state == BoothState.REVIEW && ui.filterStep -> when (code) {
+                Protocol.KEY_PREV -> stepFilter(-1)
+                Protocol.KEY_NEXT -> stepFilter(1)
+                Protocol.KEY_OK -> confirmPrint()
+                Protocol.KEY_BACK -> backToSelect()
+            }
+            ui.state == BoothState.REVIEW -> selectByRemote(code)
+            ui.state == BoothState.DONE -> if (code == Protocol.KEY_OK) finishDone()
+        }
+        log(LogEventType.SELECT, extra = "key=$code")
+    }
+
+    private fun stepFrame(step: Int) {
+        val frames = StripFrame.available(hasOverlay = _frameOverlay.value != null)
+        // 파일이 없는 PNG 프레임이 설정돼 있으면 화면처럼 컬러드(첫 칸)에서 시작한다.
+        val at = frames.indexOf(_settings.value.frame).coerceAtLeast(0)
+        selectFrame(frames[(at + step).mod(frames.size)])
+    }
+
+    private fun stepFilter(step: Int) {
+        val filters = PhotoFilter.entries
+        selectFilter(filters[(_ui.value.filter.ordinal + step).mod(filters.size)])
+    }
+
+    /**
+     * 사진 고르기: 이전·다음으로 사진을 옮겨 다니고 확인으로 고르거나 뺀다. 숫자 키는 그 번호 사진을 바로 고르거나 뺀다.
+     * 다 고르면 "다음" 버튼으로 옮겨 가서 확인을 한 번 더 누르면 필터 고르기로 간다. 뒤로는 "다시 고르기"다.
+     */
+    private fun selectByRemote(code: Int) {
+        val ui = _ui.value
+        val sel = ui.selection ?: return
+        val count = ui.shots.size
+        if (count == 0) return
+        // "다음" 버튼(count)은 다 골랐을 때만 갈 수 있다.
+        val places = if (sel.complete) count + 1 else count
+        when (code) {
+            Protocol.KEY_PREV, Protocol.KEY_NEXT -> {
+                val step = if (code == Protocol.KEY_NEXT) 1 else -1
+                val from = ui.cursor ?: if (step > 0) -1 else 0
+                _ui.update { it.copy(cursor = (from + step).mod(places)) }
+            }
+            Protocol.KEY_OK -> when (val at = ui.cursor) {
+                // 처음 누를 때: 이미 다 골라져 있으면(4컷) 바로 다음으로, 아니면 첫 사진부터 가리킨다.
+                null -> if (sel.complete) goToFilter() else _ui.update { it.copy(cursor = 0) }
+                count -> goToFilter()
+                else -> toggleByRemote(at)
+            }
+            Protocol.KEY_BACK -> {
+                clearSelection()
+                _ui.update { it.copy(cursor = 0) }
+            }
+            in Protocol.KEY_DIGIT_0 + 1..Protocol.KEY_DIGIT_0 + 9 -> toggleByRemote(code - Protocol.KEY_DIGIT_0 - 1)
+        }
+    }
+
+    private fun toggleByRemote(index: Int) {
+        if (index !in _ui.value.shots.indices) return
+        togglePhoto(index)
+        _ui.update { it.copy(cursor = if (it.selection?.complete == true) it.shots.size else index) }
+    }
+
+    private fun updateSelection(sel: ShotSelection) {
+        printRequested = false
+        _ui.update { it.copy(selection = sel, strip = if (sel.complete) it.strip else null, filterStep = it.filterStep && sel.complete) }
+        if (sel.complete) composeStrip(sel) else stripJob?.cancel()
+    }
+
+    /** 고른 사진으로 스트립을 만든다. 네 장이 안 되면(사진을 못 찍은 컷) 마지막 사진을 되풀이해 채운다. */
+    private fun composeStrip(sel: ShotSelection) {
+        val shots = _ui.value.shots
+        val sources = sel.picked.mapNotNull { shots.getOrNull(it)?.source }
+        if (sources.isEmpty()) return
+        val photos = List(StripLayout.CUTS) { i -> sources[minOf(i, sources.size - 1)] }
+        val options = _settings.value.encode
+        @OptIn(ExperimentalTime::class)
+        val caption = boothDate(Clock.System.now().toEpochMilliseconds())
+        stripJob?.cancel()
+        stripJob = viewModelScope.launch {
+            val strip = withContext(workDispatcher) {
+                val print = PrintImageEncoder.encodeStrip(photos, caption, options)
+                StripBundle(sel.picked, print, bitmapOrNull(print.toArgb(), print.width, print.height))
+            }
+            if (_ui.value.selection?.picked == sel.picked) _ui.update { it.copy(strip = strip) }
+        }
+    }
+
     private suspend fun sendPhoto(jobId: Int) {
         enterState(BoothState.PRINTING)
+        printJobId = jobId
         val link = link ?: return
-        // 사진 처리가 끝나기 전에 SEND_PHOTO가 오면 잠깐 기다린다.
-        val print = _ui.value.photo?.print
-            ?: if (photoPending) withTimeoutOrNull(PHOTO_WAIT_MS) { _ui.first { it.photo?.print != null }.photo?.print } else null
+        // 사진(여러 컷 모드는 스트립) 처리가 끝나기 전에 SEND_PHOTO가 오면 잠깐 기다린다.
+        val print = if (_ui.value.multiCut) {
+            _ui.value.strip?.print
+                ?: if (_ui.value.selection?.complete == true) {
+                    withTimeoutOrNull(PHOTO_WAIT_MS) { _ui.first { it.strip != null }.strip?.print }
+                } else {
+                    null
+                }
+        } else {
+            _ui.value.photo?.print
+                ?: if (photoPending) withTimeoutOrNull(PHOTO_WAIT_MS) { _ui.first { it.photo?.print != null }.photo?.print } else null
+        }
         if (print == null) {
             log(LogEventType.PHOTO_END, extra = "job=$jobId;ok=0;reason=no_photo")
             _ui.update { it.copy(message = "보낼 사진이 없어요") }
@@ -317,7 +780,9 @@ class BoothViewModel(
         val ms = started.elapsedNow().inWholeMilliseconds.coerceAtLeast(1)
         val kbps = print.data.size * 1000.0 / ms / 1024.0
         val speed = "${print.data.size}B / ${ms}ms (${(kbps * 10).roundToInt() / 10.0} KB/s)"
-        _ui.update { it.copy(photoSpeed = speed, message = if (ok) null else "사진을 보내지 못했어요") }
+        _ui.update {
+            it.copy(photoSpeed = speed, photoSent = it.photoSent || ok, message = if (ok) null else "사진을 보내지 못했어요")
+        }
         log(LogEventType.PHOTO_END, extra = "job=$jobId;ok=${if (ok) 1 else 0};bytes=${print.data.size};ms=$ms")
     }
 
@@ -340,6 +805,17 @@ class BoothViewModel(
         return if (at.elapsedNow().inWholeMilliseconds > STALE_FRAME_MS) VisionFrame.EMPTY else _frame.value
     }
 
+    /** 프레임 고르기의 남은 시간을 줄이고, 다 되면(또는 자동 성공 시험이면) 지금 프레임으로 넘어간다. */
+    private fun tickFrameStep(s: AppSettings) {
+        frameTicks++
+        val left = FRAME_STEP_SECONDS - (frameTicks * RESULT_INTERVAL_MS / 1000).toInt()
+        if (left <= 0 || (s.mockMode && s.mockAutoPass)) {
+            confirmFrame()
+        } else if (left != _ui.value.frameSecondsLeft) {
+            _ui.update { it.copy(frameSecondsLeft = left) }
+        }
+    }
+
     private suspend fun tick() {
         val s = _settings.value
         val ui = _ui.value
@@ -350,23 +826,34 @@ class BoothViewModel(
         val mission = ui.mission
         val judging = mission != null && (ui.state == BoothState.MISSION || ui.state == BoothState.COUNTDOWN)
         val judgement = if (judging) MissionJudge.judge(mission, frame, s.thresholds) else Judgement.NOT_EVALUATED
-        val guide = PositionGuide.guide(frame, mirrored = false, t = s.thresholds)
+        // 프레임을 고르는 동안은 자리 안내 결과를 보내지 않는다(ESP32가 촬영을 시작하지 않게).
+        val choosingFrame = ui.choosingFrame
+        if (choosingFrame) tickFrameStep(s)
+        val guide = when {
+            choosingFrame -> Guide.NO_PERSON
+            guideSkip && ui.state == BoothState.GUIDE -> Guide.OK
+            else -> PositionGuide.guide(frame, mirrored = false, t = s.thresholds)
+        }
         // 촬영 중에는 손동작을 보내지 않는다(ESP32가 REVIEW 판정을 미리 시작하지 않게).
-        val gesture = if (ui.state == BoothState.CAPTURE) Gesture.NONE else MissionJudge.reportedGesture(frame, s.thresholds)
+        val seen = if (ui.state == BoothState.CAPTURE) Gesture.NONE else MissionJudge.reportedGesture(frame, s.thresholds)
+        // 여러 컷 모드의 REVIEW는 터치로 사진 고르기다. 다 고른 뒤 "출력하기"(또는 엄지 업)만 ESP32로 보낸다.
+        val selecting = ui.state == BoothState.REVIEW && ui.multiCut
+        val gesture = if (selecting) selectGestureForEsp32(seen) else remoteGesture ?: seen
         val review = if (ui.state == BoothState.REVIEW) MissionJudge.judgeReview(frame, s.thresholds) else ReviewDecision.NONE
+        // 지나가는 사람을 뺀 참여자 수. ESP32는 이 값으로 혼자·둘이·여럿이 미션을 고른다.
+        val people = frame.participants(s.thresholds).size
 
         val success = when (ui.state) {
             BoothState.GUIDE -> guide == Guide.OK
             BoothState.MISSION -> judgement.match
-            BoothState.REVIEW -> review == ReviewDecision.PRINT
+            BoothState.REVIEW -> if (selecting) gesture == Gesture.THUMB_UP else review == ReviewDecision.PRINT
             else -> false
         }
         holdWindow.addLast(success)
         while (holdWindow.size > s.config.windowN) holdWindow.removeFirst()
-        val progress = if (s.config.holdRule) {
-            (holdWindow.count { it }.toFloat() / s.config.needK.coerceAtLeast(1)).coerceAtMost(1f)
-        } else {
-            if (success) 1f else 0f
+        val progress = when {
+            s.config.holdRule -> (holdWindow.count { it }.toFloat() / s.config.needK.coerceAtLeast(1)).coerceAtMost(1f)
+            else -> if (success) 1f else 0f
         }
 
         val packet = ResultPacket(
@@ -377,7 +864,7 @@ class BoothViewModel(
             gesture = gesture.code,
             smile = frame.smile?.let { (it * 100).roundToInt() } ?: 0,
             guide = guide.code,
-            people = frame.people.size,
+            people = people,
         )
         _ui.update {
             it.copy(
@@ -387,13 +874,14 @@ class BoothViewModel(
                 reviewDecision = review,
                 gesture = frame.gesture,
                 smile = frame.smile,
-                people = frame.people.size,
+                people = people,
             )
         }
 
         val link = link
         // 사진을 전송하는 동안에는 RESULT를 보내지 않는다.
-        if (link != null && ui.linkState == LinkState.CONNECTED && !sendingPhoto) {
+        // 완료(QR) 화면에서도 보내지 않는다. QR을 찍는 손님을 보고 ESP32가 새 판을 시작하지 않게.
+        if (link != null && ui.linkState == LinkState.CONNECTED && !sendingPhoto && ui.state != BoothState.DONE) {
             link.sendResult(packet)
             seq = (seq + 1) and 0xFF
             val comparable = packet.copy(seq = 0)
@@ -410,6 +898,9 @@ class BoothViewModel(
 
     // ---- 설정 화면 ----
 
+    /** 대기 화면에서 손님이 프레임을 골랐다. 다음 손님에게도 그대로 남는다. */
+    fun selectFrame(frame: StripFrame) = updateSettings { it.copy(frame = frame) }
+
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val old = _settings.value
         val new = transform(old)
@@ -418,6 +909,8 @@ class BoothViewModel(
         store.save(new)
         if (new.mockMode != old.mockMode) switchLink(new.mockMode)
         if (new.encode != old.encode) reencode()
+        // PNG 프레임을 고를 때마다 파일을 다시 읽는다(문서 폴더의 파일을 바꾼 뒤 다시 고르면 반영된다).
+        if (new.frame != old.frame && new.frame == StripFrame.OVERLAY) loadFrameOverlay()
         if (new.debugOverlay != old.debugOverlay) updateVisionModes()
         if (new.config != old.config) _ui.update { it.copy(configAck = null) }
     }
@@ -442,10 +935,20 @@ class BoothViewModel(
         logger.currentFile.let(deps.storage::share)
     }
 
+    fun exportTimelapse() {
+        _ui.value.timelapsePath?.let(deps.storage::share)
+    }
+
     /** Mock 모드에서 리모컨 RESET을 누른 것처럼 한다. */
     fun mockReset() {
         val mock = link as? MockBoothLink ?: return
         viewModelScope.launch { mock.simulateReset() }
+    }
+
+    /** Mock 모드에서 리모컨 키(Protocol.KEY_*)를 누른 것처럼 한다. */
+    fun mockKey(code: Int) {
+        val mock = link as? MockBoothLink ?: return
+        viewModelScope.launch { mock.simulateKey(code) }
     }
 
     // ---- 로그 ----
@@ -480,10 +983,16 @@ class BoothViewModel(
     private companion object {
         const val RESULT_INTERVAL_MS = 100L
         const val STALE_FRAME_MS = 500L
-        const val DONE_TIMEOUT_MS = 15_000L
         const val PHOTO_WAIT_MS = 15_000L
         const val DECODE_MAX_SIDE = 1280
         const val PREVIEW_MAX_SIDE = 640
+        const val STRIP_JPEG_QUALITY = 90
+
+        /** 프레임 고르기 제한 시간. 지나면 지금 고른 프레임으로 넘어간다. */
+        const val FRAME_STEP_SECONDS = 30
+
+        /** PNG 프레임 파일 이름(문서 폴더 또는 composeResources/files). */
+        const val FRAME_FILE = "frame.png"
         const val FPS_WINDOW = 30
 
         /** UTC 기준 yyyyMMdd-HHmmss. */

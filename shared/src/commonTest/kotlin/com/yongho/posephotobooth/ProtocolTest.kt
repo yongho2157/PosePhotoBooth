@@ -49,6 +49,12 @@ class ProtocolTest {
             BoothCommand.ConfigAck(BoothConfig(holdRule = false, guideOn = true, ledOn = false, missionMode = 2, windowN = 12, needK = 9)),
             Protocol.decodeCommand(bytes(0x0A, 0, 1, 0, 2, 12, 9)),
         )
+        assertEquals(BoothCommand.PrintProgress(7, 45), Protocol.decodeCommand(bytes(0x0B, 7, 45)))
+        // 100을 넘는 값은 100으로 본다.
+        assertEquals(BoothCommand.PrintProgress(7, 100), Protocol.decodeCommand(bytes(0x0B, 7, 200)))
+        // 리모컨 키: 확인, 숫자 4.
+        assertEquals(BoothCommand.Key(Protocol.KEY_OK), Protocol.decodeCommand(bytes(0x0D, 3)))
+        assertEquals(BoothCommand.Key(Protocol.KEY_DIGIT_0 + 4), Protocol.decodeCommand(bytes(0x0D, 0x14)))
     }
 
     @Test
@@ -57,6 +63,8 @@ class ProtocolTest {
         assertIs<BoothCommand.Unknown>(Protocol.decodeCommand(bytes(0x01)))
         assertIs<BoothCommand.Unknown>(Protocol.decodeCommand(bytes(0x01, 99)))
         assertIs<BoothCommand.Unknown>(Protocol.decodeCommand(bytes(0x0A, 1, 1)))
+        assertIs<BoothCommand.Unknown>(Protocol.decodeCommand(bytes(0x0B, 7)))
+        assertIs<BoothCommand.Unknown>(Protocol.decodeCommand(bytes(0x0D)))
         assertIs<BoothCommand.Unknown>(Protocol.decodeCommand(bytes(0x7F)))
     }
 
@@ -66,6 +74,7 @@ class ProtocolTest {
             BoothCommand.State(BoothState.DONE), BoothCommand.Mission(1), BoothCommand.Countdown(3), BoothCommand.Capture,
             BoothCommand.SendPhoto(9), BoothCommand.PhotoResult(9, PhotoResultCode.TIMEOUT), BoothCommand.PrintDone(9),
             BoothCommand.Distance(1234), BoothCommand.Reset, BoothCommand.ConfigAck(BoothConfig()),
+            BoothCommand.PrintProgress(9, 60), BoothCommand.Key(Protocol.KEY_BACK),
         )
         all.forEach { assertEquals(it, Protocol.decodeCommand(Protocol.encodeCommand(it))) }
     }

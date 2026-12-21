@@ -11,6 +11,8 @@ import UIKit
 final class CameraService: NSObject, VisionEngine, IosPhotoCapturer, IosPhotoDecoder {
 
     let previewView = PreviewView()
+    /// 분석 프레임을 함께 받아 타임랩스를 만든다.
+    let timelapse = TimelapseWriter()
 
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "posebooth.session")
@@ -95,7 +97,7 @@ final class CameraService: NSObject, VisionEngine, IosPhotoCapturer, IosPhotoDec
         session.startRunning()
     }
 
-    /// 가로 화면 방향이 바뀌면 프리뷰, 분석 프레임, 사진의 회전 각도를 맞춘다.
+    /// 화면 방향(가로·세로)이 바뀌면 프리뷰, 분석 프레임, 사진의 회전 각도를 맞춘다.
     private func setUpRotation(_ camera: AVCaptureDevice) {
         // Mac에서 iPad 앱으로 돌 때는 RotationCoordinator 값(0도)대로면 영상이 뒤집혀 나온다. 180도로 고정한다.
         if ProcessInfo.processInfo.isiOSAppOnMac {
@@ -281,10 +283,31 @@ final class CameraService: NSObject, VisionEngine, IosPhotoCapturer, IosPhotoDec
         }
         return drawn ? IosRgba(data: bytes, width: Int32(width), height: Int32(height)) : nil
     }
+
+    func encodeJpeg(rgba: IosRgba, quality: Double) -> Data? {
+        let width = Int(rgba.width)
+        let height = Int(rgba.height)
+        guard let provider = CGDataProvider(data: rgba.data as CFData),
+              let image = CGImage(
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: width * 4,
+                  space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: false,
+                  intent: .defaultIntent
+              ) else { return nil }
+        return UIImage(cgImage: image).jpegData(compressionQuality: CGFloat(quality))
+    }
 }
 
 extension CameraService: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        timelapse.append(sampleBuffer)
         analyze(sampleBuffer)
     }
 }
