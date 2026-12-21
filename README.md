@@ -34,6 +34,7 @@ PosePhotoBooth/
 │     └─ iosMain/                   # Swift 구현을 받는 연결부(NSData ↔ ByteArray), UIKitView 프리뷰
 ├─ androidApp/                      # Android 앱(MainActivity, 권한 요청, 매니페스트)
 ├─ iosApp/                          # Xcode 프로젝트. Swift: CameraService(AVFoundation + MediaPipe)
+├─ firmware/posebooth_main/         # ESP32 펌웨어(Arduino 스케치). 설명은 docs/firmware-main.md
 └─ models/                          # MediaPipe 모델 파일. Android assets와 iOS 앱 번들이 함께 쓴다.
 ```
 

@@ -1,5 +1,7 @@
 # 펌웨어: 포즈부스 전체 진행 (BLE 규약 v0.5)
 
+> 스케치 파일은 [`firmware/posebooth_main/posebooth_main.ino`](../firmware/posebooth_main/posebooth_main.ino)에 있습니다. 이 문서 아래쪽의 코드와 같은 내용이니, 고칠 때는 두 곳을 함께 고치세요.
+
 키를 누르지 않아도 손님이 다가오면 한 판이 처음부터 끝까지 돌아가는 ESP32 펌웨어입니다. 앱의 Mock 모드(`MockBoothLink.kt`)가 하던 일을 그대로 ESP32로 옮겼고, 부품 제어는 [`firmware-hardware-test.md`](firmware-hardware-test.md)에서 확인한 코드를 썼습니다.
 
 ESP32 core 3.3.12, 보드 `ESP32 Dev Module`, Adafruit NeoPixel 1.16.0, IRremote 4.7.1로 컴파일을 확인했습니다(플래시 86% 사용). 실제 부스에서 한 판을 끝까지 돌려 보는 것은 아직입니다.

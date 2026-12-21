@@ -1,0 +1,959 @@
+// 포즈부스 ESP32 펌웨어 (BLE 규약 v0.5, 9조 회로도 Rev 1.0)
+// 진행: IDLE → GUIDE → [CUT n/4 → MISSION → 3·2·1 → CAPTURE] × 4 → REVIEW → PRINTING → DONE → IDLE
+// 앱의 MockBoothLink.kt와 같은 순서로 움직인다.
+
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLE2902.h>
+#include <Adafruit_NeoPixel.h>
+#define NO_LED_FEEDBACK_CODE  // 보드 LED로 IR 수신을 표시하지 않는다
+#include <IRremote.hpp>
+// ===== 핀 =====
+#define PIN_IR       34   // IR 수신기 1838 OUT (입력 전용 핀)
+#define PIN_BUZZER   25   // LOW일 때 소리, 쉴 때는 HIGH
+#define PIN_US_TRIG  26
+#define PIN_US_ECHO  27
+#define PIN_LED      13
+#define PIN_PRN_TX   17   // ESP32 TX → 프린터 RX
+#define PIN_PRN_RX   16   // 프린터 TX → ESP32 RX (선택, 프린터 TX가 5V면 잇지 않는다)
+
+// ===== 장치 설정 =====
+#define LED_COUNT      24
+#define LED_BRIGHTNESS 76    // 255의 30%
+#define PRINTER_BAUD   115200  // 프린터 자체 시험 페이지에 적힌 값
+#define RASTER_CMD     0     // 0 = GS v 0, 1 = DC2 * (부품 시험에서 체크무늬가 나온 쪽)
+#define BAND_ROWS      48    // 한 번에 보내는 줄 수
+#define PRINT_HEAT_TIME 80   // 가열 시간(10µs 단위, 10~250). 작을수록 옅게, 너무 작으면 흐려진다. 시리얼 +/-로 맞춰 본다
+
+// ===== 진행 설정 =====
+#define TOTAL_CUTS           4       // 4면 찍은 네 장이 그대로 스트립. 5 이상이면 앱에서 네 장을 고른다
+#define PERSON_CM            150     // 초음파가 이보다 가까우면 사람이 있는 것으로 본다
+#define PERSON_READS         3       // 연속 3번(0.6초) 가까우면 GUIDE 시작
+#define CAMERA_FRAMES        10      // 또는 카메라에 참여자가 연속 10프레임(1초) 보이면 GUIDE 시작
+#define GUIDE_EMPTY_MS       10000   // GUIDE에서 이만큼 아무도 없으면 IDLE
+#define MISSION_TIMEOUT_MS   10000   // 미션을 못 해도 이만큼 지나면 3·2·1
+#define COUNTDOWN_STEP_MS    1000
+#define BETWEEN_CUTS_MS      1500    // 찰칵 뒤 다음 컷까지 (앱이 사진을 찍을 시간)
+#define CAPTURE_TO_REVIEW_MS 2000
+#define REVIEW_TIMEOUT_MS    120000  // 고르기 화면에서 2분 동안 출력을 안 누르면 처음으로
+#define PRINT_WAIT_MS        40000   // SEND_PHOTO 뒤 이 안에 사진을 못 받으면 처음으로
+#define DONE_TO_IDLE_MS      5000
+#define DISTANCE_EVERY_MS    200
+
+// ===== IR 리모컨 버튼 (NEC command 값) =====
+// 리모컨마다 다르다. 아무 버튼이나 누르면 시리얼에 "IR NEC address=0x0 command=0x45"처럼 찍히니 그 값으로 바꾼다
+// 기본값은 흔한 21키 리모컨(CH- CH CH+ / |<< >>| ▶|| / - + EQ / 0~9) 기준
+#define IR_BTN_RESET  0x45  // CH-  처음으로
+#define IR_BTN_PREV   0x44  // |<<  이전
+#define IR_BTN_NEXT   0x40  // >>|  다음 (미션 중에는 미션 건너뛰고 바로 3·2·1)
+#define IR_BTN_OK     0x43  // ▶||  확인 (대기 화면에서는 프레임 고르기로)
+#define IR_BTN_BACK   0x07  // −    뒤로
+// 숫자 0~9. 사진 고르기 화면에서 그 번호 사진을 고르거나 뺀다
+const uint8_t IR_DIGITS[10] = {0x16, 0x0C, 0x18, 0x5E, 0x08, 0x1C, 0x5A, 0x42, 0x52, 0x4A};
+
+// ===== BLE UUID (앱의 Protocol.kt와 같아야 한다) =====
+#define SERVICE_UUID "7dcf431a-8d39-4953-81bd-9b8bf1b34a6e"
+#define RESULT_UUID  "1827062a-d803-4d55-8c01-555d4d99b20e"
+#define COMMAND_UUID "56d3cdc8-21ea-48d0-8b16-47a857351308"
+#define PHOTO_UUID   "fcce1807-016a-4a7b-86e8-20953f0f6025"
+#define CONFIG_UUID  "ccfe66cd-b13e-4fd6-a00c-9a9464833159"
+
+// ===== 규약 =====
+enum : uint8_t {
+  CMD_STATE = 0x01, CMD_MISSION = 0x02, CMD_COUNTDOWN = 0x03, CMD_CAPTURE = 0x04,
+  CMD_SEND_PHOTO = 0x05, CMD_PHOTO_RESULT = 0x06, CMD_PRINT_DONE = 0x07, CMD_DISTANCE = 0x08,
+  CMD_RESET = 0x09, CMD_CONFIG_ACK = 0x0A, CMD_PRINT_PROGRESS = 0x0B, CMD_CUT = 0x0C,
+  CMD_KEY = 0x0D,
+};
+
+// KEY 명령의 키 값 (앱의 Protocol.kt와 같아야 한다). 숫자 키는 KEY_DIGIT_0 + 숫자
+enum : uint8_t { KEY_PREV = 1, KEY_NEXT = 2, KEY_OK = 3, KEY_BACK = 4, KEY_DIGIT_0 = 0x10 };
+
+// id는 STATE 명령 값과 같다
+enum BoothState : uint8_t {
+  ST_IDLE = 0, ST_GUIDE = 1, ST_MISSION = 2, ST_COUNTDOWN = 3, ST_CAPTURE = 4,
+  ST_REVIEW = 5, ST_PRINTING = 6, ST_DONE = 7, ST_ERROR = 8,
+};
+const char* STATE_NAMES[] = {"IDLE", "GUIDE", "MISSION", "COUNTDOWN", "CAPTURE", "REVIEW", "PRINTING", "DONE", "ERROR"};
+
+const uint8_t GUIDE_OK = 0;
+const uint8_t GESTURE_THUMB_UP = 1;
+const uint8_t GESTURE_OPEN_PALM = 2;
+
+// 인원수별 무작위 미션 (docs/firmware-missions.md). 4번 활짝 웃기는 고정으로만
+const uint8_t SOLO_POOL[]  = {1, 3, 5, 6, 7};
+const uint8_t DUO_POOL[]   = {10, 11, 12, 13, 14};
+const uint8_t GROUP_POOL[] = {20, 21, 22, 23};
+
+// RESULT 8바이트
+struct Result {
+  uint8_t seq, missionId, match, score, gesture, smile, guide, people;
+};
+
+// CONFIG 6바이트. 기본값은 앱과 같다
+struct Config {
+  uint8_t holdRule = 1, guideOn = 1, ledOn = 1, missionMode = 0, windowN = 10, needK = 8;
+};
+Config cfg;
+
+// "최근 N개 중 K개" 규칙. holdRule이 꺼져 있으면 첫 성공에 바로 진행
+struct HoldWindow {
+  bool v[255];
+  int head = 0, len = 0, hits = 0;
+
+  void clear() { head = len = hits = 0; }
+
+  bool push(bool ok) {
+    if (!cfg.holdRule) return ok;
+    int n = max(1, (int)cfg.windowN);
+    while (len >= n) {
+      hits -= v[(head - len + 255) % 255];
+      len--;
+    }
+    v[head] = ok;
+    head = (head + 1) % 255;
+    len++;
+    hits += ok;
+    return hits >= cfg.needK;
+  }
+
+  float progress() { return cfg.holdRule ? min(1.0f, hits / (float)max(1, (int)cfg.needK)) : 0.0f; }
+};
+
+// ===== 전역 =====
+Adafruit_NeoPixel ring(LED_COUNT, PIN_LED, NEO_GRB + NEO_KHZ800);
+HardwareSerial& printer = Serial2;
+BLECharacteristic* commandChar;
+
+// BLE 콜백(다른 태스크)에서 받은 것은 큐와 플래그로 loop에 넘긴다. 알림은 loop에서만 보낸다
+QueueHandle_t resultQueue;
+QueueHandle_t configQueue;
+volatile bool connected = false;
+volatile bool connectEvent = false;
+volatile bool disconnectEvent = false;
+unsigned long connectedAt = 0;
+bool synced = false;  // 연결 뒤 앱이 알림을 구독할 시간을 주고 IDLE을 한 번 보냈는지
+
+// 진행 상태
+BoothState state = ST_IDLE;
+unsigned long stateAt = 0;
+unsigned long stepAt = 0;
+uint8_t cut = 0;
+uint8_t mission = 0;
+uint8_t countdownN = 0;
+uint8_t jobId = 0;
+bool usedMission[32];
+HoldWindow window, palmWindow;
+// 앱이 완료(QR) 화면에 있다. 그동안 앱은 RESULT를 보내지 않으므로 RESULT가 다시 오면 끝난 것으로 본다
+bool padOnDone = false;
+
+// 사람 감지
+int lastDistance = -1;
+int nearReads = 0;
+int cameraFrames = 0;
+unsigned long lastPresentAt = 0;
+unsigned long lastDistanceAt = 0;
+
+// 최근 인원수 (미션 고르기)
+const int PEOPLE_WINDOW = 10;
+uint8_t peopleSeen[PEOPLE_WINDOW];
+int peopleCount = 0, peopleHead = 0;
+
+// PHOTO 수신 (네컷 스트립 384 x 1216까지)
+#define PHOTO_MAX 58368
+uint8_t photoBuf[PHOTO_MAX];
+uint8_t photoJob = 0;
+uint16_t photoW = 0, photoH = 0;
+uint32_t photoTotal = 0, photoCrc = 0, photoReceived = 0;
+uint16_t photoNextIndex = 0;
+bool photoBad = false;
+volatile int photoResult = -1;  // END에서 정해지는 결과 코드 (0 OK, 1 CRC, 2 길이)
+
+uint8_t heatTime = PRINT_HEAT_TIME;  // 시리얼 +/-로 바꾼다. 다시 켜면 PRINT_HEAT_TIME으로 돌아간다
+
+// 프린터 연결 시험용. 시리얼 b(보레이트 훑기), x(TX/RX 바꾸기)로 바꾼다. 다시 켜면 #define 값으로 돌아간다
+uint32_t prnBaud = PRINTER_BAUD;
+int prnTx = PIN_PRN_TX, prnRx = PIN_PRN_RX;
+
+// ===== 작은 도구 =====
+
+uint16_t rd16(const uint8_t* p) { return p[0] | (p[1] << 8); }
+uint32_t rd32(const uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+uint32_t crc32(const uint8_t* data, size_t len) {
+  uint32_t crc = 0xFFFFFFFF;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320 & -(crc & 1));
+  }
+  return ~crc;
+}
+
+void beep(int freq, int ms) {
+  ledcAttach(PIN_BUZZER, freq, 8);
+  ledcWrite(PIN_BUZZER, 128);
+  delay(ms);
+  ledcDetach(PIN_BUZZER);
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, HIGH);  // 소리 끄기
+}
+
+// 못 재면 -1
+int readDistanceCm() {
+  digitalWrite(PIN_US_TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(PIN_US_TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(PIN_US_TRIG, LOW);
+  unsigned long us = pulseIn(PIN_US_ECHO, HIGH, 30000);  // 30ms ≈ 5m
+  if (us == 0) return -1;
+  return us / 58;
+}
+
+// ===== BLE =====
+
+class ServerCb : public BLEServerCallbacks {
+  void onConnect(BLEServer*) override {
+    connected = true;
+    connectEvent = true;
+  }
+  void onDisconnect(BLEServer* s) override {
+    connected = false;
+    disconnectEvent = true;
+    s->startAdvertising();
+  }
+};
+
+class ResultCb : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) override {
+    auto v = c->getValue();
+    if (v.length() == sizeof(Result)) xQueueSend(resultQueue, v.c_str(), 0);  // 꽉 차면 버린다
+  }
+};
+
+class ConfigCb : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) override {
+    auto v = c->getValue();
+    if (v.length() == sizeof(Config)) xQueueSend(configQueue, v.c_str(), 0);
+  }
+};
+
+// 출력 이미지 조각: START → DATA… → END. 앱의 ble/PhotoReceiver.kt와 같은 확인을 한다
+class PhotoCb : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) override {
+    auto v = c->getValue();
+    const uint8_t* b = (const uint8_t*)v.c_str();
+    size_t n = v.length();
+    if (n < 2) return;
+    switch (b[0]) {
+      case 0x01:  // START [01, job, w(2), h(2), total(4), crc(4)]
+        if (n < 14) return;
+        photoJob = b[1];
+        photoW = rd16(b + 2);
+        photoH = rd16(b + 4);
+        photoTotal = rd32(b + 6);
+        photoCrc = rd32(b + 10);
+        photoReceived = 0;
+        photoNextIndex = 0;
+        photoBad = photoTotal > PHOTO_MAX || photoW % 8 != 0;
+        break;
+      case 0x02: {  // DATA [02, job, index(2), payload…]
+        if (n < 4 || b[1] != photoJob || photoBad) return;
+        size_t len = n - 4;
+        if (rd16(b + 2) != photoNextIndex || photoReceived + len > photoTotal) {
+          photoBad = true;
+          return;
+        }
+        memcpy(photoBuf + photoReceived, b + 4, len);
+        photoReceived += len;
+        photoNextIndex++;
+        break;
+      }
+      case 0x03:  // END [03, job]
+        if (b[1] != photoJob || photoBad || photoReceived != photoTotal) photoResult = 2;
+        else photoResult = (crc32(photoBuf, photoTotal) == photoCrc) ? 0 : 1;
+        break;
+    }
+  }
+};
+
+void notify(const uint8_t* data, size_t len) {
+  if (!connected) return;
+  commandChar->setValue((uint8_t*)data, len);
+  commandChar->notify();
+}
+
+void send1(uint8_t cmd) { notify(&cmd, 1); }
+void send2(uint8_t cmd, uint8_t a) { uint8_t m[] = {cmd, a}; notify(m, 2); }
+void send3(uint8_t cmd, uint8_t a, uint8_t b) { uint8_t m[] = {cmd, a, b}; notify(m, 3); }
+
+void setupBle() {
+  BLEDevice::init("POSEBOOTH-9");
+  BLEDevice::setMTU(247);  // PHOTO 조각이 최대 244바이트
+
+  BLEServer* server = BLEDevice::createServer();
+  server->setCallbacks(new ServerCb());
+  BLEService* svc = server->createService(SERVICE_UUID);
+
+  svc->createCharacteristic(RESULT_UUID, BLECharacteristic::PROPERTY_WRITE_NR)
+     ->setCallbacks(new ResultCb());
+  commandChar = svc->createCharacteristic(COMMAND_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+  commandChar->addDescriptor(new BLE2902());
+  svc->createCharacteristic(PHOTO_UUID, BLECharacteristic::PROPERTY_WRITE)
+     ->setCallbacks(new PhotoCb());
+  svc->createCharacteristic(CONFIG_UUID, BLECharacteristic::PROPERTY_WRITE)
+     ->setCallbacks(new ConfigCb());
+  svc->start();
+
+  BLEAdvertising* adv = BLEDevice::getAdvertising();
+  adv->addServiceUUID(SERVICE_UUID);
+  adv->setScanResponse(true);  // 이름은 스캔 응답으로 보내서 광고 31바이트에 UUID 자리를 남긴다
+  BLEDevice::startAdvertising();
+}
+
+// ===== 미션 고르기 =====
+
+void rememberPeople(uint8_t people) {
+  peopleSeen[peopleHead] = people;
+  peopleHead = (peopleHead + 1) % PEOPLE_WINDOW;
+  if (peopleCount < PEOPLE_WINDOW) peopleCount++;
+}
+
+// 최근 값 중 가장 많이 나온 인원수(같으면 큰 값)
+uint8_t recentPeople() {
+  int counts[5] = {0};
+  for (int i = 0; i < peopleCount; i++) counts[min(peopleSeen[i], (uint8_t)4)]++;
+  int best = 0;
+  for (int n = 1; n <= 4; n++) if (counts[n] >= counts[best]) best = n;
+  return best;
+}
+
+// 한 판 안에서 이미 낸 미션은 묶음을 다 쓸 때까지 다시 내지 않는다
+uint8_t pickFrom(const uint8_t* pool, int n) {
+  int fresh = 0;
+  for (int i = 0; i < n; i++) if (!usedMission[pool[i]]) fresh++;
+  if (fresh == 0) {
+    for (int i = 0; i < n; i++) usedMission[pool[i]] = false;
+    fresh = n;
+  }
+  int k = random(fresh);
+  for (int i = 0; i < n; i++) {
+    if (usedMission[pool[i]]) continue;
+    if (k-- == 0) {
+      usedMission[pool[i]] = true;
+      return pool[i];
+    }
+  }
+  return pool[0];
+}
+
+uint8_t pickMission() {
+  if (cfg.missionMode != 0) return cfg.missionMode;
+  uint8_t n = recentPeople();
+  if (n >= 3) return pickFrom(GROUP_POOL, sizeof(GROUP_POOL));
+  if (n == 2) return pickFrom(DUO_POOL, sizeof(DUO_POOL));
+  return pickFrom(SOLO_POOL, sizeof(SOLO_POOL));
+}
+
+// ===== 진행 =====
+
+// REVIEW는 앱이 마지막 컷을 찍고 스스로 들어가므로 STATE를 보내지 않는다(보내면 고르던 사진이 초기화된다)
+void setState(BoothState s, bool sendToPad = true) {
+  state = s;
+  stateAt = millis();
+  if (sendToPad) send2(CMD_STATE, s);
+  Serial.printf("[%s]\n", STATE_NAMES[s]);
+}
+
+void enterIdle() {
+  window.clear();
+  nearReads = 0;
+  cameraFrames = 0;
+  setState(ST_IDLE);
+}
+
+void enterGuide() {
+  window.clear();
+  lastPresentAt = millis();
+  setState(ST_GUIDE);
+}
+
+void startMission() {
+  mission = pickMission();
+  window.clear();
+  palmWindow.clear();
+  send2(CMD_MISSION, mission);
+  setState(ST_MISSION);
+  Serial.printf("  미션 %u (인원 %u)\n", mission, recentPeople());
+}
+
+// 한 판을 첫 컷부터. CUT 1을 받으면 앱은 앞 판의 사진을 버린다
+void startRound() {
+  cut = 1;
+  memset(usedMission, 0, sizeof(usedMission));
+  send3(CMD_CUT, cut, TOTAL_CUTS);
+  Serial.printf("  컷 %u/%u\n", cut, TOTAL_CUTS);
+  startMission();
+}
+
+void startCountdown() {
+  setState(ST_COUNTDOWN);
+  countdownN = 3;
+  stepAt = millis();
+  send2(CMD_COUNTDOWN, countdownN);
+  beep(1500, 120);
+}
+
+void startPrinting() {
+  jobId++;
+  setState(ST_PRINTING);
+  send2(CMD_SEND_PHOTO, jobId);
+  Serial.printf("  SEND_PHOTO job=%u\n", jobId);
+}
+
+// ===== 인쇄 =====
+
+// ESC @ 초기화 뒤 ESC 7(가열 점 수, 가열 시간, 가열 간격). 초기화가 가열 설정도 되돌리므로 매번 같이 보낸다
+void printerInit() {
+  const uint8_t init[] = {0x1B, 0x40, 0x1B, 0x37, 11, heatTime, 40};
+  printer.write(init, sizeof(init));
+}
+
+void rasterHeader(int cmd, int bytesPerRow, int rows) {
+  if (cmd == 0) {
+    const uint8_t h[] = {0x1D, 0x76, 0x30, 0x00,
+                         (uint8_t)bytesPerRow, (uint8_t)(bytesPerRow >> 8),
+                         (uint8_t)rows, (uint8_t)(rows >> 8)};
+    printer.write(h, sizeof(h));
+  } else {
+    const uint8_t h[] = {0x12, 0x2A, (uint8_t)rows, (uint8_t)bytesPerRow};
+    printer.write(h, sizeof(h));
+  }
+}
+
+// 받은 사진을 BAND_ROWS줄씩 인쇄하면서 PRINT_PROGRESS를 5%마다 보낸다
+// 한 줄 photoW/8 바이트, 왼쪽 점이 최상위 비트, 1 = 검은 점
+void printPhoto() {
+  const int bytesPerRow = photoW / 8;
+  unsigned long startedAt = millis();
+  Serial.printf("  인쇄 시작 %ux%u, %u바이트 (%lu baud면 약 %lu초)\n",
+                photoW, photoH, photoTotal, prnBaud, photoTotal * 10UL / prnBaud);
+  printerInit();
+  int lastPct = 0;
+  for (int y = 0; y < photoH; y += BAND_ROWS) {
+    int rows = min(BAND_ROWS, photoH - y);
+    rasterHeader(RASTER_CMD, bytesPerRow, rows);
+    for (int r = 0; r < rows; r++) {
+      printer.write(photoBuf + (y + r) * bytesPerRow, bytesPerRow);
+      int pct = (y + r + 1) * 100 / photoH;
+      if (pct / 5 != lastPct / 5) {
+        lastPct = pct;
+        send3(CMD_PRINT_PROGRESS, photoJob, pct);
+      }
+    }
+  }
+  printer.print("\n\n\n");
+  printer.flush();
+  Serial.printf("  인쇄 데이터 다 보냄 (%lu ms)\n", millis() - startedAt);
+}
+
+// 프린터 UART를 지금 prnBaud, prnTx, prnRx로 다시 연다. 쓰지 않게 된 핀은 입력으로 돌려 놓는다
+void beginPrinter() {
+  printer.end();
+  pinMode(PIN_PRN_TX, INPUT);
+  pinMode(PIN_PRN_RX, INPUT);
+  printer.begin(prnBaud, SERIAL_8N1, prnRx, prnTx);
+}
+
+void printTestText() {
+  Serial.printf("프린터 글자 시험: TX=IO%d, RX=IO%d, %lu baud로 보냄\n", prnTx, prnRx, prnBaud);
+  printerInit();
+  printer.println("POSE BOOTH 9");
+  printer.println("printer test OK");
+  printer.print("\n\n\n");
+  printer.flush();
+  Serial.println("  보내기 끝. 종이가 안 나오면 배선·전원·보레이트를 본다");
+}
+
+// DLE EOT 1~4로 프린터 상태를 묻는다. 프린터 TX → PIN_PRN_RX가 이어져 있어야 답이 온다
+void queryPrinterStatus() {
+  Serial.printf("프린터 상태 묻기 (답은 IO%d로 받음)\n", prnRx);
+  while (printer.available()) printer.read();
+  for (uint8_t n = 1; n <= 4; n++) {
+    const uint8_t q[] = {0x10, 0x04, n};
+    printer.write(q, sizeof(q));
+    printer.flush();
+    unsigned long t = millis();
+    while (!printer.available() && millis() - t < 500) delay(1);
+    if (printer.available()) Serial.printf("  DLE EOT %u → 0x%02X\n", n, printer.read());
+    else Serial.printf("  DLE EOT %u → 답 없음\n", n);
+  }
+}
+
+// 프린터 종합 시험(시리얼 P). 초기화 → 글자 → 체크무늬 비트맵 → 상태 묻기를 차례로 하고 단계마다 시리얼에 남긴다
+// 종이에 글자와 체크무늬가 다 나오면 배선·보레이트·RASTER_CMD가 모두 맞는 것이다
+void printerFullTest() {
+  unsigned long startedAt = millis();
+  Serial.println();
+  Serial.println("== 프린터 시험 (P) ==");
+  Serial.printf("  설정: ESP32 TX=IO%d → 프린터 RX, ESP32 RX=IO%d ← 프린터 TX(선택), %lu baud\n", prnTx, prnRx, prnBaud);
+  Serial.printf("  가열 시간 %u, RASTER_CMD %d (%s)\n", heatTime, RASTER_CMD, RASTER_CMD == 0 ? "GS v 0" : "DC2 *");
+
+  unsigned long t = millis();
+  printerInit();
+  printer.flush();
+  Serial.printf("  [1/4] 초기화 ESC @ + ESC 7 (7바이트) 보냄, %lu ms\n", millis() - t);
+
+  t = millis();
+  size_t sent = printer.println("POSE BOOTH 9");
+  sent += printer.printf("TX=IO%d RX=IO%d\n", prnTx, prnRx);
+  sent += printer.printf("%lu baud heat %u\n", prnBaud, heatTime);
+  printer.flush();
+  Serial.printf("  [2/4] 글자 3줄 (%u바이트) 보냄, %lu ms\n", (unsigned)sent, millis() - t);
+
+  // 8점짜리 체크무늬 384 x 64. 깨진 글자가 나오면 RASTER_CMD를 반대로 바꾼다
+  const int bytesPerRow = 48, rows = 64;
+  t = millis();
+  rasterHeader(RASTER_CMD, bytesPerRow, rows);
+  for (int y = 0; y < rows; y++) {
+    uint8_t b = (y / 8) % 2 ? 0x00 : 0xFF;
+    for (int bx = 0; bx < bytesPerRow; bx++) {
+      printer.write(b);
+      b = ~b;
+    }
+  }
+  printer.print("\n\n\n");
+  printer.flush();
+  Serial.printf("  [3/4] 체크무늬 %dx%d (%d바이트) 보냄, %lu ms\n", bytesPerRow * 8, rows, bytesPerRow * rows, millis() - t);
+
+  Serial.println("  [4/4] 상태 묻기");
+  queryPrinterStatus();
+
+  Serial.printf("== 프린터 시험 끝 (%lu ms) ==\n", millis() - startedAt);
+  Serial.println("  종이가 안 나옴 → 9V 전원, 프린터 RX 선이 IO17인지, GND, 보레이트(b), 선 방향(x)");
+  Serial.println("  글자는 나오는데 체크무늬 자리에 깨진 글자 → RASTER_CMD를 반대로");
+}
+
+// 보레이트를 바꿔 가며 "BAUD 숫자"를 찍는다. 종이에 바르게 찍힌 줄의 숫자를 PRINTER_BAUD에 넣는다
+void scanBaud() {
+  static const uint32_t BAUDS[] = {9600, 19200, 38400, 57600, 115200};
+  uint32_t keep = prnBaud;
+  Serial.printf("보레이트 훑기 (TX=IO%d)\n", prnTx);
+  for (uint32_t b : BAUDS) {
+    prnBaud = b;
+    beginPrinter();
+    Serial.printf("  %lu baud로 보냄\n", b);
+    printerInit();
+    printer.printf("BAUD %lu OK\n\n", b);
+    printer.flush();
+    delay(1500);  // 프린터가 앞 줄을 다 찍을 시간
+  }
+  prnBaud = keep;
+  beginPrinter();
+  Serial.printf("  %lu baud로 되돌림. 종이에 바르게 찍힌 숫자가 맞는 보레이트\n", keep);
+}
+
+// 선이 거꾸로 꽂혔는지 보려고 TX와 RX 핀을 맞바꾼 뒤 글자 시험과 상태 묻기를 한다
+void swapPrinterPins() {
+  int t = prnTx;
+  prnTx = prnRx;
+  prnRx = t;
+  beginPrinter();
+  Serial.printf("TX/RX 바꿈: 이제 TX=IO%d, RX=IO%d (종이가 나오면 #define 두 값을 맞바꾼다)\n", prnTx, prnRx);
+  printTestText();
+  queryPrinterStatus();
+}
+
+// 흰색 → 검정 17단계 회색 띠. 가열 시간을 맞출 때 본다
+void printGraySample() {
+  static const uint8_t BAYER[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  const int bytesPerRow = 48, rows = 48;
+  printerInit();
+  printer.printf("heat %u\n", heatTime);
+  rasterHeader(RASTER_CMD, bytesPerRow, rows);
+  for (int y = 0; y < rows; y++) {
+    for (int bx = 0; bx < bytesPerRow; bx++) {
+      uint8_t b = 0;
+      for (int bit = 0; bit < 8; bit++) {
+        int x = bx * 8 + bit;
+        int level = x * 17 / 384;  // 0(흰색) ~ 16(검정)
+        if (BAYER[y % 4][x % 4] < level) b |= 0x80 >> bit;
+      }
+      printer.write(b);
+    }
+  }
+  printer.print("\n\n\n");
+}
+
+// ===== RESULT 처리 =====
+
+void onResult(const Result& r) {
+  padOnDone = false;
+  rememberPeople(r.people);
+  cameraFrames = r.people >= 1 ? cameraFrames + 1 : 0;
+
+  switch (state) {
+    case ST_GUIDE:
+      if (!cfg.guideOn || window.push(r.guide == GUIDE_OK)) startRound();
+      break;
+    case ST_MISSION:
+      if (window.push(r.missionId == mission && r.match)) {
+        beep(2500, 60);
+        startCountdown();
+      }
+      break;
+    case ST_REVIEW: {
+      // 여러 컷 모드: 앱은 "출력하기"를 누르면 gesture를 계속 엄지 업으로 보낸다
+      bool thumb = window.push(r.gesture == GESTURE_THUMB_UP);
+      bool palm = palmWindow.push(r.gesture == GESTURE_OPEN_PALM);  // 한 장 모드에서만 온다
+      if (thumb) startPrinting();
+      else if (palm) startRound();
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void onConfig(const uint8_t* b) {
+  cfg.holdRule = b[0];
+  cfg.guideOn = b[1];
+  cfg.ledOn = b[2];
+  cfg.missionMode = b[3];
+  cfg.windowN = max((uint8_t)1, b[4]);
+  cfg.needK = max((uint8_t)1, b[5]);
+  uint8_t ack[1 + sizeof(Config)] = {CMD_CONFIG_ACK, cfg.holdRule, cfg.guideOn, cfg.ledOn, cfg.missionMode, cfg.windowN, cfg.needK};
+  notify(ack, sizeof(ack));
+  Serial.printf("CONFIG hold=%u guide=%u led=%u mission=%u N=%u K=%u\n",
+                cfg.holdRule, cfg.guideOn, cfg.ledOn, cfg.missionMode, cfg.windowN, cfg.needK);
+  // 운영자 "미션 다시 뽑기": 미션 중에 받으면 새 설정으로 다시 고른다
+  if (state == ST_MISSION) startMission();
+}
+
+// ===== 시간으로 넘어가는 것 =====
+
+void tick() {
+  unsigned long now = millis();
+  unsigned long inState = now - stateAt;
+
+  switch (state) {
+    case ST_IDLE:
+      if (nearReads >= PERSON_READS || cameraFrames >= CAMERA_FRAMES) enterGuide();
+      break;
+    case ST_GUIDE:
+      if (now - lastPresentAt >= GUIDE_EMPTY_MS) enterIdle();
+      break;
+    case ST_MISSION:
+      if (inState >= MISSION_TIMEOUT_MS) startCountdown();
+      break;
+    case ST_COUNTDOWN:
+      if (now - stepAt < COUNTDOWN_STEP_MS) break;
+      stepAt = now;
+      if (countdownN > 1) {
+        countdownN--;
+        send2(CMD_COUNTDOWN, countdownN);
+        beep(1500, 120);
+      } else {
+        send1(CMD_CAPTURE);
+        setState(ST_CAPTURE, false);
+        beep(2500, 250);
+      }
+      break;
+    case ST_CAPTURE:
+      if (cut < TOTAL_CUTS && inState >= BETWEEN_CUTS_MS) {
+        cut++;
+        send3(CMD_CUT, cut, TOTAL_CUTS);
+        Serial.printf("  컷 %u/%u\n", cut, TOTAL_CUTS);
+        startMission();
+      } else if (cut >= TOTAL_CUTS && inState >= CAPTURE_TO_REVIEW_MS) {
+        window.clear();
+        palmWindow.clear();
+        setState(ST_REVIEW, false);
+      }
+      break;
+    case ST_REVIEW:
+      if (inState >= REVIEW_TIMEOUT_MS) {
+        send1(CMD_RESET);
+        enterIdle();
+      }
+      break;
+    case ST_PRINTING:
+      if (inState >= PRINT_WAIT_MS) {
+        Serial.println("  사진을 받지 못함");
+        enterIdle();
+      }
+      break;
+    case ST_DONE:
+      if (inState >= DONE_TO_IDLE_MS) enterIdle();
+      break;
+    default:
+      break;
+  }
+}
+
+// ===== LED =====
+
+void fillRing(uint32_t color, int lit = LED_COUNT, uint32_t rest = 0) {
+  for (int i = 0; i < LED_COUNT; i++) ring.setPixelColor(i, i < lit ? color : rest);
+  ring.show();
+}
+
+// 0~255를 오르내리는 값 (period ms)
+uint8_t breathe(int period) {
+  int t = millis() % period;
+  int half = period / 2;
+  return (t < half ? t : period - t) * 255 / half;
+}
+
+void updateLed() {
+  if (!connected) {  // 앱을 기다리는 중: 빨강 천천히
+    fillRing(ring.Color(breathe(3000) / 4, 0, 0));
+    return;
+  }
+  if (!cfg.ledOn) {
+    fillRing(0);
+    return;
+  }
+  switch (state) {
+    case ST_IDLE:
+      fillRing(ring.Color(0, 0, 20 + breathe(4000) / 4));
+      break;
+    case ST_GUIDE:
+      fillRing(ring.Color(40, 40, 40));
+      break;
+    case ST_MISSION:  // 유지 게이지만큼 초록
+      fillRing(ring.Color(0, 200, 0), round(window.progress() * LED_COUNT), ring.Color(15, 15, 15));
+      break;
+    case ST_COUNTDOWN:  // 3·2·1에 맞춰 줄어드는 흰 링
+      fillRing(ring.Color(120, 120, 120), countdownN * LED_COUNT / 3);
+      break;
+    case ST_CAPTURE:  // 찰칵 순간 조명
+      fillRing(millis() - stateAt < 400 ? ring.Color(255, 255, 255) : ring.Color(30, 30, 30));
+      break;
+    case ST_REVIEW:
+      fillRing(ring.Color(0, 20 + breathe(2000) / 3, 0));
+      break;
+    case ST_PRINTING: {  // 도는 파란 점
+      int pos = (millis() / 60) % LED_COUNT;
+      for (int i = 0; i < LED_COUNT; i++) ring.setPixelColor(i, i == pos ? ring.Color(0, 0, 200) : ring.Color(0, 0, 10));
+      ring.show();
+      break;
+    }
+    case ST_DONE:
+      fillRing(ring.Color(0, 200, 0));
+      break;
+    default:
+      fillRing(ring.Color(200, 0, 0));
+      break;
+  }
+}
+
+// ===== IR 리모컨 =====
+
+// 리모컨 버튼을 KEY 명령의 키 값으로. 안 쓰는 버튼은 0
+uint8_t irKey(uint16_t command) {
+  if (command == IR_BTN_PREV) return KEY_PREV;
+  if (command == IR_BTN_NEXT) return KEY_NEXT;
+  if (command == IR_BTN_OK) return KEY_OK;
+  if (command == IR_BTN_BACK) return KEY_BACK;
+  for (uint8_t n = 0; n < 10; n++) if (command == IR_DIGITS[n]) return KEY_DIGIT_0 + n;
+  return 0;
+}
+
+// 터치 대신 쓴다. 화면에서 고르는 일(프레임, 사진, 필터, 완료)은 앱이 KEY를 받아서 한다
+void handleIr() {
+  if (!IrReceiver.decode()) return;
+  IRData d = IrReceiver.decodedIRData;  // resume 뒤에는 덮어써지므로 복사해 둔다
+  IrReceiver.resume();
+  if ((d.flags & IRDATA_FLAGS_IS_REPEAT) || d.protocol == UNKNOWN) return;  // 누르고 있는 반복 신호와 잡음은 무시
+  Serial.printf("IR %s address=0x%X command=0x%X\n", getProtocolString(d.protocol), d.address, d.command);
+
+  if (d.command == IR_BTN_RESET) {
+    beep(3000, 40);
+    send1(CMD_RESET);
+    enterIdle();
+    return;
+  }
+  uint8_t key = irKey(d.command);
+  if (key == 0 || !connected || !synced) return;
+  beep(3000, 40);
+  send2(CMD_KEY, key);
+  if (key == KEY_OK && state == ST_IDLE && !padOnDone) {
+    enterGuide();  // 사람 감지를 건너뛰고 프레임 고르기부터. 완료 화면의 확인은 앱의 "완료"로만 쓴다
+  } else if (key == KEY_NEXT && state == ST_MISSION) {
+    startCountdown();  // 미션 건너뛰고 바로 3·2·1
+  }
+}
+
+// ===== 시리얼 (운영·디버그용) =====
+
+void printMenu() {
+  Serial.println();
+  Serial.println("== POSEBOOTH-9 ==");
+  Serial.println(" s  한 판 바로 시작 (사람 감지 건너뛰기)");
+  Serial.println(" r  처음으로 (RESET)");
+  Serial.println(" i  지금 상태");
+  Serial.println(" p  프린터 글자 시험");
+  Serial.println(" P  프린터 종합 시험 (글자 + 체크무늬 + 상태, 단계별 로그)");
+  Serial.println(" q  프린터 상태 묻기 (프린터 TX 선이 있어야 답이 옴)");
+  Serial.println(" b  보레이트 9600~115200을 돌아가며 글자 시험");
+  Serial.println(" x  프린터 TX/RX 핀 맞바꾸고 글자 시험 (선이 거꾸로인지 확인)");
+  Serial.println(" g  회색 띠 출력 (진하기 확인)");
+  Serial.println(" +  진하게 (가열 시간 +10) 후 회색 띠");
+  Serial.println(" -  옅게 (가열 시간 -10) 후 회색 띠");
+  Serial.println(" h  이 메뉴");
+}
+
+void handleKey(char ch) {
+  switch (ch) {
+    case 's':
+      if (connected && (state == ST_IDLE || state == ST_GUIDE)) startRound();
+      break;
+    case 'r':
+      send1(CMD_RESET);
+      enterIdle();
+      break;
+    case 'i':
+      Serial.printf("상태 %s, 컷 %u/%u, 미션 %u, 거리 %d cm, 인원 %u, 연결 %s\n",
+                    STATE_NAMES[state], cut, TOTAL_CUTS, mission, lastDistance, recentPeople(), connected ? "됨" : "안 됨");
+      Serial.printf("CONFIG hold=%u guide=%u led=%u mission=%u N=%u K=%u\n",
+                    cfg.holdRule, cfg.guideOn, cfg.ledOn, cfg.missionMode, cfg.windowN, cfg.needK);
+      Serial.printf("가열 시간 %u, 프린터 TX=IO%d RX=IO%d %lu baud\n", heatTime, prnTx, prnRx, prnBaud);
+      break;
+    case 'p':
+      printTestText();
+      break;
+    case 'P':
+      printerFullTest();
+      break;
+    case 'q':
+      queryPrinterStatus();
+      break;
+    case 'b':
+      scanBaud();
+      break;
+    case 'x':
+      swapPrinterPins();
+      break;
+    case 'g':
+      printGraySample();
+      break;
+    case '+':
+    case '-':
+      heatTime = constrain(heatTime + (ch == '+' ? 10 : -10), 10, 250);
+      Serial.printf("가열 시간 %u (코드에 넣으려면 PRINT_HEAT_TIME %u)\n", heatTime, heatTime);
+      printGraySample();
+      break;
+    case 'h':
+      printMenu();
+      break;
+    case '\r':
+    case '\n':
+    case ' ':
+      break;
+    default:
+      Serial.printf("모르는 키 '%c' (0x%02X). h로 메뉴\n", ch, ch);
+      break;
+  }
+}
+
+// ===== setup / loop =====
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, HIGH);  // 켜자마자 소리 나지 않게
+  pinMode(PIN_US_TRIG, OUTPUT);
+  pinMode(PIN_US_ECHO, INPUT);
+
+  ring.begin();
+  ring.setBrightness(LED_BRIGHTNESS);
+  fillRing(0);
+
+  printer.begin(prnBaud, SERIAL_8N1, prnRx, prnTx);
+  IrReceiver.begin(PIN_IR, DISABLE_LED_FEEDBACK);
+
+  resultQueue = xQueueCreate(32, sizeof(Result));
+  configQueue = xQueueCreate(4, sizeof(Config));
+  setupBle();
+
+  Serial.println("광고 시작: POSEBOOTH-9");
+  printMenu();
+  beep(2000, 80);
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  if (Serial.available()) handleKey(Serial.read());
+
+  // 연결과 끊김
+  if (connectEvent) {
+    connectEvent = false;
+    connectedAt = now;
+    synced = false;
+    padOnDone = false;
+    Serial.println("패드 연결됨");
+  }
+  if (disconnectEvent) {
+    disconnectEvent = false;
+    state = ST_IDLE;
+    Serial.println("패드 연결 끊김, 다시 광고");
+  }
+  // 앱이 COMMAND 알림을 구독할 시간을 1초 준 뒤 IDLE부터 맞춘다
+  if (connected && !synced && now - connectedAt >= 1000) {
+    synced = true;
+    enterIdle();
+  }
+
+  handleIr();
+
+  uint8_t cfgBytes[sizeof(Config)];
+  while (xQueueReceive(configQueue, cfgBytes, 0) == pdTRUE) onConfig(cfgBytes);
+
+  // 거리: 0.2초마다 재서 앱으로 보내고 사람 감지에 쓴다
+  if (now - lastDistanceAt >= DISTANCE_EVERY_MS) {
+    lastDistanceAt = now;
+    lastDistance = readDistanceCm();
+    bool near = lastDistance > 0 && lastDistance < PERSON_CM;
+    nearReads = near ? nearReads + 1 : 0;
+    if (near) lastPresentAt = now;
+    if (lastDistance > 0) send3(CMD_DISTANCE, lastDistance & 0xFF, lastDistance >> 8);
+  }
+
+  if (connected && synced) {
+    Result r;
+    while (xQueueReceive(resultQueue, &r, 0) == pdTRUE) {
+      if (r.people >= 1) lastPresentAt = now;
+      onResult(r);
+    }
+
+    // 사진을 다 받았으면 결과를 먼저 답하고(앱은 12초 기다린다) 인쇄한다. 실패면 앱이 한 번 다시 보낸다
+    if (photoResult >= 0) {
+      int code = photoResult;
+      photoResult = -1;
+      send3(CMD_PHOTO_RESULT, photoJob, code);
+      Serial.printf("  PHOTO_RESULT job=%u code=%d %ux%u\n", photoJob, code, photoW, photoH);
+      if (code == 0 && state == ST_PRINTING) {
+        updateLed();
+        printPhoto();
+        send2(CMD_PRINT_DONE, photoJob);
+        setState(ST_DONE);
+        beep(2000, 100);
+        beep(2500, 100);
+        beep(3000, 150);
+        xQueueReset(resultQueue);  // 인쇄하는 동안 쌓인 옛 결과는 버린다
+        padOnDone = true;
+      }
+    }
+
+    tick();
+  }
+
+  static unsigned long lastLedAt = 0;
+  if (now - lastLedAt >= 40) {
+    lastLedAt = now;
+    updateLed();
+  }
+}
