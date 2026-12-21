@@ -128,25 +128,80 @@ class RecommendTest {
         }
     }
 
+    /** 프롬프트의 "Poses:" 아래 줄 머리 번호(후보 순서 그대로). */
+    private fun listedIds(prompt: String): List<Int> = prompt.lines().mapNotNull { it.substringBefore(" = ", "").toIntOrNull() }
+
+    @Test
+    fun recommenderCanReorderCandidatesAndDropConstraint() = runTest {
+        val llm = FakeLlm({ "12" })
+        val ctx = PoseContext(2, 1.0f, 0.1f, 0.2f, 0.3f)
+        LlmMissionRecommender(llm).recommend(ctx, ctx.candidates.reversed())
+        assertEquals(ctx.candidates.reversed().map { it.id }, listedIds(llm.prompts.last()))
+        assertEquals(ctx.candidates.reversed().map { it.id.toString() }, llm.lastChoices)
+
+        val r = LlmMissionRecommender(llm).recommend(ctx, constrain = false)
+        assertTrue(llm.lastChoices.isEmpty(), "제한 없이 물을 때는 후보 목록을 넘기지 않는다")
+        assertEquals(Mission.SHOULDER_HUG, r.mission)
+    }
+
     @Test
     fun benchReportsTimesAndUnloadsModel() = runTest {
-        val llm = FakeLlm({ it.first() })
+        // 상황을 읽고 고르는 모델 흉내: 멀리 있거나 떨어져 서 있으면 뒤쪽 후보, 아니면 두 번째 후보.
+        val llm = FakeLlm(answer = { "" })
+        val smart = object : TextGenerator by llm {
+            override suspend fun generate(prompt: String, choices: List<String>, maxTokens: Int): LlmReply {
+                llm.generate(prompt, choices, maxTokens)
+                val ids = listedIds(prompt).sorted()
+                val pick = if ("far" in prompt) ids.last() else ids[1]
+                return LlmReply(text = "$pick", ms = 800, setupMs = 100, memoryMb = 730, availableMb = 880)
+            }
+        }
         var fps = 29.7f
         val report = LlmBench.run(
-            llm, "/tmp/m.litertlm", "m.litertlm", useGpu = false,
+            smart, "/tmp/m.litertlm", "m.litertlm", useGpu = false,
             live = PoseContext.from(frame(person())), fps = { fps.also { fps = 24f } },
         )
         assertTrue(report.ok, report.lines.joinToString("\n"))
         assertTrue(llm.unloaded)
-        assertEquals(LlmBench.SAMPLES.size + 1, llm.prompts.size)
-        assertNotNull(report.lines.firstOrNull { "평균 0.8초" in it })
+        // 기본 6번(시험 상황 5 + 지금 화면) + 순서 뒤집기 5번 + 제한 없이 5번
+        assertEquals(LlmBench.SAMPLES.size * 3 + 1, llm.prompts.size)
+        assertNotNull(report.lines.firstOrNull { "평균 0.8초" in it && "준비 0.1초 + 생성 0.7초" in it })
         assertTrue("byModel=6/6" in report.csv)
+        assertTrue("varies=1" in report.csv && "sameAfterReverse=5/5" in report.csv)
         assertTrue("fpsBefore=29.7" in report.csv && "fpsMin=24.0" in report.csv)
+        assertTrue("freeByModel=5/5" in report.csv)
+    }
+
+    @Test
+    fun benchFlagsModelThatAlwaysTakesTheFirstCandidate() = runTest {
+        // 2026-12-21 Mac 시험에서 Gemma 3 270M이 보인 모습: 무엇을 물어도 맨 앞 후보.
+        val llm = FakeLlm(answer = { "" })
+        val firstOnly = object : TextGenerator by llm {
+            override suspend fun generate(prompt: String, choices: List<String>, maxTokens: Int) =
+                LlmReply(text = "${listedIds(prompt).first()}", ms = 500, memoryMb = 700, availableMb = 900)
+        }
+        val report = LlmBench.run(firstOnly, "/tmp/m", "m", useGpu = false, live = null, fps = { 30f })
+        assertFalse(report.ok)
+        assertTrue(report.lines.last().contains("맨 앞 후보만"), report.lines.last())
+        assertTrue("varies=0" in report.csv && "sameAfterReverse=0/5" in report.csv && "firstPicked=5>5" in report.csv)
+    }
+
+    @Test
+    fun benchFlagsModelThatIgnoresTheSituation() = runTest {
+        // 순서를 바꿔도 늘 가장 작은 번호: 맨 앞 후보를 따라가지는 않지만 상황도 보지 않는다.
+        val llm = FakeLlm(answer = { "" })
+        val lowest = object : TextGenerator by llm {
+            override suspend fun generate(prompt: String, choices: List<String>, maxTokens: Int) =
+                LlmReply(text = "${listedIds(prompt).min()}", ms = 500, memoryMb = 700, availableMb = 900)
+        }
+        val report = LlmBench.run(lowest, "/tmp/m", "m", useGpu = false, live = null, fps = { 30f })
+        assertFalse(report.ok)
+        assertTrue(report.lines.last().contains("상황이 달라도 같은 포즈"), report.lines.last())
     }
 
     @Test
     fun benchFlagsSlowFpsAndLoadFailure() = runTest {
-        val slow = LlmBench.run(FakeLlm({ it.first() }), "/tmp/m", "m", useGpu = true, live = null, fps = { 9f })
+        val slow = LlmBench.run(FakeLlm({ it.firstOrNull() ?: "1" }), "/tmp/m", "m", useGpu = true, live = null, fps = { 9f })
         assertFalse(slow.ok)
         assertTrue(slow.lines.last().contains("포즈 인식이 느려짐"))
 

@@ -18,3 +18,7 @@ captures
 **/xcshareddata/WorkspaceSettings.xcsettings
 node_modules/
 iosApp/build/
+# LiteRT-LM 바이너리(약 100MB). iosApp/LiteRTLM/fetch-xcframework.sh로 받는다
+iosApp/LiteRTLM/CLiteRTLM.xcframework/
+# 포즈 추천 언어 모델 파일(.litertlm, 수백 MB). 저장소에 올리지 않는다
+llm-models/

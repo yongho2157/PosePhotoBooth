@@ -37,7 +37,10 @@ data class LlmLoad(
 data class LlmReply(
     val text: String?,
     val error: String? = null,
+    /** 요청부터 답까지 걸린 전체 시간. */
     val ms: Int = 0,
+    /** 그중 모델에 묻기 전 준비(대화 만들기, 출력 제한 준비)에 든 시간. 플랫폼이 모르면 0. */
+    val setupMs: Int = 0,
     val memoryMb: Int = 0,
     val availableMb: Int = 0,
 )
@@ -134,9 +137,17 @@ data class Recommendation(val mission: Mission, val byModel: Boolean, val reply:
  */
 class LlmMissionRecommender(private val llm: TextGenerator, private val random: Random = Random.Default) {
 
-    suspend fun recommend(ctx: PoseContext): Recommendation {
-        val candidates = ctx.candidates
-        val reply = llm.generate(RecommendPrompt.build(ctx, candidates), candidates.map { it.id.toString() }, RecommendPrompt.MAX_TOKENS)
+    /**
+     * @param candidates 고를 수 있는 미션. 프롬프트에 이 순서로 적힌다.
+     * @param constrain false면 출력 제한 없이 묻고 답에서 번호를 찾는다(시험에서 둘을 비교한다).
+     */
+    suspend fun recommend(
+        ctx: PoseContext,
+        candidates: List<Mission> = ctx.candidates,
+        constrain: Boolean = true,
+    ): Recommendation {
+        val choices = if (constrain) candidates.map { it.id.toString() } else emptyList()
+        val reply = llm.generate(RecommendPrompt.build(ctx, candidates), choices, RecommendPrompt.MAX_TOKENS)
         val picked = reply.text?.let { RecommendPrompt.parse(it, candidates) }
         return Recommendation(mission = picked ?: candidates.random(random), byModel = picked != null, reply = reply)
     }

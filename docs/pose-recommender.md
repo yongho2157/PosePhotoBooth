@@ -1,5 +1,7 @@
 # 포즈 추천 모델 시험 (패드 안 언어 모델)
 
+> 촬영에 쓰는 추천은 언어 모델이 아니라 [`pose-live-recommender.md`](pose-live-recommender.md)의 실시간 포즈 추천입니다. 이 문서는 언어 모델을 패드에서 돌려 본 시험 기능의 설명입니다. 시험 결과 추천 한 번에 2.5초가 걸리고 고른 포즈가 상황과 무관해서(늘 맨 앞 후보) 촬영에는 쓰지 않기로 했습니다.
+
 지금 부스는 ESP32가 인원 묶음 안에서 미션을 **무작위**로 고릅니다. 이것을 패드 안에서 도는 작은 언어 모델이 "지금 서 있는 모습"을 보고 고르게 바꾸려는 작업의 **첫 단계**입니다. 이 단계에서는 촬영 흐름은 그대로 두고, 설정 화면에서 **이 iPad가 모델을 감당하는지**만 잽니다.
 
 ```
@@ -14,16 +16,15 @@
 
 ## 준비 (한 번만)
 
-### 1. Xcode에 LiteRTLM 패키지 추가
+### 1. LiteRTLM 패키지 (이미 들어 있음)
 
-1. `iosApp/iosApp.xcodeproj`를 열고 **File › Add Package Dependencies…**
-2. 오른쪽 위 검색 칸에 `https://github.com/google-ai-edge/LiteRT-LM.git`
-3. **Dependency Rule**은 **Exact Version `0.21.0`** (코드를 이 버전의 API에 맞춰 썼습니다)
-4. 제품 목록에서 **LiteRTLM**만 `iosApp` 타깃에 추가합니다(`LiteRTLMFoundationModels`는 필요 없음).
+모델 실행 라이브러리는 로컬 패키지 `iosApp/LiteRTLM`으로 프로젝트에 들어 있어서 Xcode에서 따로 추가할 것이 없습니다. 공식 저장소를 Xcode에 바로 넣으면 저장소 전체를 받느라 한 시간 넘게 걸리고 Git LFS 오류·"invalid archive" 오류가 나서, MediaPipe처럼 필요한 부분만 로컬 패키지로 두었습니다([`iosApp/LiteRTLM/README.md`](../iosApp/LiteRTLM/README.md)).
 
-패키지를 추가하기 전에도 앱은 그대로 빌드됩니다(`LlmService.swift`가 `#if canImport(LiteRTLM)`으로 감싸져 있음). 그때는 시험 버튼이 "모델 실행 라이브러리가 없어요"라고 알려 줍니다.
+바이너리 `iosApp/LiteRTLM/CLiteRTLM.xcframework`(약 100MB)는 git에 올리지 않습니다. **저장소를 새로 받은 컴퓨터에서는** 한 번 받아야 빌드됩니다.
 
-`no such module LiteRTLM`이 나오면: 프로젝트 › iosApp 타깃 › General › **Frameworks, Libraries, and Embedded Content**의 `+`에서 LiteRTLM을 넣습니다.
+```sh
+sh iosApp/LiteRTLM/fetch-xcframework.sh
+```
 
 ### 2. 모델 파일 받기
 
@@ -48,22 +49,32 @@
 
 1. 앱에서 **오른쪽 위 모서리를 길게 눌러** 설정 화면을 엽니다.
 2. **포즈 추천 모델 (시험)** › **추천 모델 시험 (CPU)**. 카메라 앞에 사람이 서 있으면 그 상황도 함께 추천시켜 봅니다.
-3. 10~30초 뒤 결과가 뜹니다. **GPU로 시험**도 한 번 눌러 비교합니다.
+3. 30초~1분 뒤 결과가 뜹니다. **GPU로 시험**도 한 번 눌러 비교합니다.
+
+시험은 세 번에 걸쳐 묻습니다: ① 시험 상황 5개(+지금 화면), ② 같은 상황을 후보 순서만 뒤집어서, ③ 출력 제한 없이.
 
 ```
 모델: gemma3-270m-it-q8.litertlm (CPU)
-불러오기 3.1초 · 메모리 410MB → 760MB (최고 790MB)
-앱이 더 쓸 수 있는 메모리: 최저 1350MB
-추천 한 번: 평균 0.9초 (0.7~1.6초)
+불러오기 1.0초 · 메모리 451MB → 668MB (최고 700MB)
+앱이 더 쓸 수 있는 메모리: 최저 15683MB
+추천 한 번: 평균 2.5초 (2.5~2.6초) = 준비 …초 + 생성 …초
+출력 제한 없이 물으면: 평균 …초, 읽을 수 있는 답 …/5
 모델이 고른 횟수: 6/6 (나머지는 무작위로 대신함)
-포즈 인식 FPS: 시험 전 29.7 → 시험 중 최저 22.4
-· 혼자·가까이 → 브이 (1.6초)
-· 둘이·붙어서 → 하이파이브 (0.8초)
+포즈 인식 FPS: 시험 전 31.5 → 시험 중 최저 25.7
+· 혼자·가까이 → 만세 (2.5초)
+· 혼자·멀리·머리 위 좁음 → 만세 (2.5초)
+· 둘이·붙어서 → 같이 만세 (2.6초)
 …
-판정: 이 패드에서 쓸 수 있어요
+상황에 따라 다른 포즈를 고름: 아니오 (혼자끼리·둘이끼리 답이 같음)
+후보 순서를 뒤집으면: 같은 포즈 …/5, 맨 앞 후보를 고른 횟수 5 → …
+출력 제한 없는 답: …
+판정: 그대로는 어려워요 (추천이 느림, …)
 ```
 
-(위 숫자는 화면 모양을 보여 주는 예시입니다. 실제 값은 기기에서 재야 합니다.)
+위 숫자 중 채워진 것은 2026-12-21 **Mac**(My Mac, Designed for iPad)에서 Gemma 3 270M으로 처음 돌린 결과입니다. iPad mini 6 값은 아직 재지 않았습니다. 이 첫 시험에서 두 가지가 드러났습니다.
+
+- 추천 한 번이 상황과 상관없이 늘 2.5초였다. 글 길이와 무관하게 일정해서 생성이 아니라 **준비 단계**(대화 만들기, 출력 제한 준비)가 느린 것으로 보고, 대화를 한 번만 만들어 복제해 쓰도록 바꾸고 준비·생성 시간을 나눠 재게 했다.
+- 모델이 어떤 상황에서도 **맨 앞 후보**(만세·같이 만세·다같이 만세)를 골랐다. 상황을 읽고 고른 것인지 보려고 "후보 순서 뒤집기"와 "상황에 따라 다른 포즈를 고름" 항목을 넣었다.
 
 ### 판정 기준 (`LlmBench`)
 
@@ -73,11 +84,13 @@
 | 시험 중 포즈 인식 FPS | 15 이상 | 1초 유지 판정(초당 10번)이 흔들린다 |
 | 앱이 더 쓸 수 있는 메모리 | 300MB 이상 | 촬영·타임랩스 중에 앱이 꺼질 수 있다 |
 | 모델이 고른 횟수 | 1번 이상 | 모델 답을 전혀 못 읽으면 무작위와 같다 |
+| 상황에 따라 다른 포즈 | 인원이 같은 두 상황(가까이/멀리, 붙어서/떨어져서)의 답이 다를 것 | 답이 같으면 상황을 보지 않고 고르는 것이라 "추천"이 아니다 |
+| 후보 순서 뒤집기 | 순서를 바꿔도 같은 포즈를 고를 것 | 늘 맨 앞 후보를 고르면 순서를 따라갈 뿐이다 |
 
 결과는 로그에도 남습니다. `event`가 `LLM_TEST`인 줄의 `extra`:
 
 ```
-model=…;backend=CPU;ok=1;loadMs=…;memBeforeMb=…;memAfterMb=…;memMaxMb=…;availMinMb=…;avgMs=…;minMs=…;maxMs=…;byModel=6/6;fpsBefore=…;fpsMin=…;picks=3+6+11+14+21+5
+model=…;backend=CPU;ok=0;loadMs=…;memBeforeMb=…;memAfterMb=…;memMaxMb=…;availMinMb=…;avgMs=…;setupMs=…;minMs=…;maxMs=…;byModel=6/6;fpsBefore=…;fpsMin=…;picks=1+1+10+10+20+1;reversedPicks=…;varies=0;sameAfterReverse=…/5;firstPicked=5>…;freeAvgMs=…;freeByModel=…/5
 ```
 
 ## 코드
@@ -89,6 +102,7 @@ model=…;backend=CPU;ok=1;loadMs=…;memBeforeMb=…;memAfterMb=…;memMaxMb=�
 | `shared/…/recommend/LlmBench.kt` | 시험 실행과 판정 |
 | `shared/src/iosMain/…/IosLlm.kt` | Swift 구현을 받는 연결부 |
 | `iosApp/iosApp/LlmService.swift` | LiteRT-LM으로 모델 실행, 메모리 측정 |
+| `iosApp/LiteRTLM/` | LiteRT-LM v0.21.0 Swift API 로컬 패키지(소스 + 바이너리 받는 스크립트) |
 | `shared/src/commonTest/…/RecommendTest.kt` | 상황 요약·프롬프트·답 읽기·무작위 대체·시험 보고 테스트 |
 
 출력 제한: 모델에 `(10|11|12|13|14)` 같은 정규식을 걸어 후보 번호만 나오게 합니다(LiteRT-LM의 `ResponseFormat.regex`). 모델이 이 기능을 지원하지 않으면 제한 없이 다시 묻고, 답에서 후보에 있는 첫 번호를 찾습니다. 둘 다 안 되면 후보 중 무작위입니다.
@@ -96,16 +110,11 @@ model=…;backend=CPU;ok=1;loadMs=…;memBeforeMb=…;memAfterMb=…;memMaxMb=�
 ## 알아둘 점
 
 - **Swift 쪽은 아직 빌드해 보지 않았습니다.** LiteRT-LM v0.21.0 소스를 보고 맞춰 썼지만 Xcode에서 컴파일·실행한 적은 없습니다. 공유 코드의 추천 로직과 테스트는 Kotlin 2.4.21로 컴파일해 10개 모두 통과를 확인했습니다.
-- LiteRT-LM의 Swift API는 문서상 **Early Preview**입니다. 버전을 올리면 API가 바뀔 수 있으니 `0.21.0`에 고정해 두세요.
+- LiteRT-LM의 Swift API는 문서상 **Early Preview**입니다. 버전을 올리면 API가 바뀔 수 있습니다. 올리는 방법은 `iosApp/LiteRTLM/README.md`에 있습니다.
 - 공개된 속도·메모리 수치는 최신 폰 기준입니다. iPad mini 6(A15) 값은 이 시험으로 직접 재야 합니다.
 - 270M 모델을 미세조정 없이 쓰면 "모델이 골랐다"는 것은 맞지만 고른 포즈가 무작위보다 낫다는 근거는 약합니다. 발표에 쓰려면 무작위와 추천의 성공 시간·시간 초과율을 비교해야 합니다.
 - Android(갤럭시 탭)는 아직 연결하지 않았습니다(`NoTextGenerator`). 시험 버튼을 누르면 라이브러리가 없다고 나옵니다.
 
-## 다음 단계 (시험이 통과하면)
+## 그 뒤
 
-촬영 흐름에 넣는 것은 **펌웨어를 고치지 않고** 할 수 있습니다. ESP32는 CONFIG의 `missionMode`가 0이 아니면 그 번호를 그대로 미션으로 씁니다(`pickMission`).
-
-1. 자리 안내(GUIDE) 동안 `PoseContext`를 만들고 첫 컷의 미션을 추천받아 `missionMode`에 넣어 CONFIG를 보낸다.
-2. 컷을 찍을 때마다(CAPTURE 뒤 1.5초 사이) 다음 컷의 미션을 추천받아 다시 CONFIG를 보낸다. 이번 판에 낸 미션은 `PoseContext.used`로 뺀다.
-3. 추천이 제때 안 오면 `missionMode = 0`(지금의 무작위)으로 둔다.
-4. 실험 조건에 "미션 고르기: 무작위 / 모델 추천"을 넣고 로그에 남겨 두 조건을 비교한다.
+촬영 흐름에는 언어 모델 대신 식으로 계산하는 추천을 넣었습니다. ESP32에 전하는 방법은 처음 계획대로입니다(자리 안내 동안 추천, 컷마다 다음 미션을 CONFIG의 `missionMode`로 전달, 추천이 없으면 ESP32가 무작위로 고름, 무작위와 비교할 수 있게 로그에 남김). 펌웨어는 고치지 않았습니다. [`pose-live-recommender.md`](pose-live-recommender.md)를 보세요.

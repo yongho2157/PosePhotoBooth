@@ -12,8 +12,8 @@ import kotlin.coroutines.resume
 /** error가 null이면 성공. 메모리는 앱이 쓰는 양(MB), availableMb는 앱이 더 쓸 수 있는 양. */
 class IosLlmLoad(val error: String?, val loadMs: Int, val memoryBeforeMb: Int, val memoryMb: Int, val availableMb: Int)
 
-/** 실패하면 text가 null이고 error에 이유가 들어 있다. */
-class IosLlmReply(val text: String?, val error: String?, val ms: Int, val memoryMb: Int, val availableMb: Int)
+/** 실패하면 text가 null이고 error에 이유가 들어 있다. setupMs는 ms 중 모델에 묻기 전 준비에 든 시간. */
+class IosLlmReply(val text: String?, val error: String?, val ms: Int, val setupMs: Int, val memoryMb: Int, val availableMb: Int)
 
 interface IosTextGenerator {
     /** LiteRTLM 패키지가 앱에 들어 있는가. */
@@ -41,7 +41,7 @@ internal class IosTextGeneratorAdapter(private val swift: IosTextGenerator) : Te
         suspendCancellableCoroutine { cont ->
             val pattern = if (choices.isEmpty()) null else choices.joinToString("|", prefix = "(", postfix = ")")
             swift.generate(prompt, pattern, maxTokens) { r ->
-                if (cont.isActive) cont.resume(LlmReply(r.text, r.error, r.ms, r.memoryMb, r.availableMb))
+                if (cont.isActive) cont.resume(LlmReply(r.text, r.error, r.ms, r.setupMs, r.memoryMb, r.availableMb))
             }
         }
 
