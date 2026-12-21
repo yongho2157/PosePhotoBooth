@@ -22,7 +22,7 @@ PosePhotoBooth/
 │     │  ├─ booth/                  # BoothViewModel, 상태별 인식 모드(VisionModes)
 │     │  ├─ ble/                    # Protocol, BoothLink, KableBoothLink, MockBoothLink, PhotoReceiver
 │     │  ├─ vision/                 # VisionEngine 등 플랫폼 인터페이스, MissionJudge, PositionGuide
-│     │  ├─ recommend/              # 포즈 추천(시험 단계): PoseContext, 프롬프트, TextGenerator, LlmBench
+│     │  ├─ recommend/              # 포즈 추천: PoseContext, MissionFit, LiveRecommender (+ 언어 모델 시험: 프롬프트, LlmBench)
 │     │  ├─ photo/                  # PrintImageEncoder(자르기·축소·흑백·보정·디더링·패킹), Bmp
 │     │  ├─ log/                    # ExperimentLogger (CSV)
 │     │  ├─ platform/               # AppStorage, SettingsStore
@@ -59,6 +59,7 @@ PosePhotoBooth/
 | MediaPipe tasks-vision (Android) | 1.2.3 |
 | MediaPipeTasksVision (iOS, Swift Package Manager, 로컬 래퍼 `iosApp/MediaPipeVision`) | 1.2.3 |
 | MediaPipe 모델 | `pose_landmarker_lite.task`, `gesture_recognizer.task` (float16/latest) |
+| LiteRT-LM (iOS, 로컬 패키지 `iosApp/LiteRTLM`, 언어 모델 시험용) | 0.21.0 |
 | Xcode / iOS SDK | 27.2 |
 | iOS 최소 버전 | 17.0 (`AVCaptureDevice.RotationCoordinator` 때문) |
 
@@ -82,10 +83,11 @@ MediaPipe iOS 메모:
 
 ### iPad
 
-1. `iosApp/iosApp.xcodeproj`를 Xcode로 엽니다. 처음 열면 MediaPipe 바이너리를 받느라 시간이 조금 걸립니다.
-2. Signing & Capabilities에서 Team을 고릅니다(또는 `iosApp/Configuration/Config.xcconfig`의 `TEAM_ID`를 채웁니다).
-3. iPad를 연결하고 실행합니다. Kotlin 프레임워크는 빌드 단계에서 Gradle이 자동으로 만듭니다.
-4. 처음 실행하면 카메라와 블루투스 권한을 묻습니다.
+1. 저장소를 새로 받은 컴퓨터라면 먼저 `sh iosApp/LiteRTLM/fetch-xcframework.sh`를 한 번 실행합니다(약 100MB). 이 바이너리는 git에 올리지 않아서, 없으면 빌드가 되지 않습니다.
+2. `iosApp/iosApp.xcodeproj`를 Xcode로 엽니다. 처음 열면 MediaPipe 바이너리를 받느라 시간이 조금 걸립니다.
+3. Signing & Capabilities에서 Team을 고릅니다(또는 `iosApp/Configuration/Config.xcconfig`의 `TEAM_ID`를 채웁니다).
+4. iPad를 연결하고 실행합니다. Kotlin 프레임워크는 빌드 단계에서 Gradle이 자동으로 만듭니다.
+5. 처음 실행하면 카메라와 블루투스 권한을 묻습니다.
 
 > **무료 Apple ID 서명은 7일 뒤 만료됩니다.** 만료되면 앱이 열리지 않으니 **발표 직전에 다시 설치**하세요.
 
@@ -101,7 +103,7 @@ MediaPipe iOS 메모:
 ## 운영
 
 - **설정 화면**: 화면 **오른쪽 위 모서리를 길게 누르면** 열립니다. 손님은 버튼 없이 손동작과 리모컨으로 진행하고, 설정 화면은 운영자만 씁니다.
-- 설정 화면에서 바꿀 수 있는 것: 실제/Mock 전환, 실험 조건(CONFIG: 1초 유지 규칙, 설 자리 안내, LED, 미션 고정, N/K), 디더링 방식(오차 확산/순서 디더링), 밝기·대비·감마, 출력 좌우 반전, 판정 문턱값, 디버그 오버레이, 로그, 시행 기록(시행 시작/성공/실패).
+- 설정 화면에서 바꿀 수 있는 것: 실제/Mock 전환, 실험 조건(CONFIG: 1초 유지 규칙, 설 자리 안내, LED, 미션 고정, N/K), 포즈 고르기(무작위/상황 추천)와 부스 기록 지우기, 디더링 방식(오차 확산/순서 디더링), 밝기·대비·감마, 출력 좌우 반전, 판정 문턱값, 디버그 오버레이, 로그, 시행 기록(시행 시작/성공/실패).
 - 설정은 문서 폴더의 `settings.properties`에 저장돼 다음 실행에도 유지됩니다.
 - **iPad 고정**: 설정 > 손쉬운 사용 > 사용법 유도(Guided Access)를 켜고, 앱에서 측면 버튼을 세 번 눌러 시작하면 다른 앱으로 나갈 수 없습니다.
 
@@ -113,6 +115,7 @@ MediaPipe iOS 메모:
 - **손님 진행 순서(패드 화면)**: ① 프레임 고르기 → ② 촬영 → ③ 사진 고르기 → ④ 필터 고르기 → ⑤ 출력·QR. ①은 ESP32가 GUIDE로 넘어온 뒤 패드가 먼저 보여 주는 화면이고, "다음"을 누르거나 30초가 지날 때까지 패드가 자리 안내 결과를 보내지 않아 촬영이 시작되지 않습니다(펌웨어는 그대로). ③④는 REVIEW 안에서 패드가 혼자 합니다. 필터와 프레임은 QR로 받는 컬러 네컷에 들어가고 인쇄는 흑백입니다. 실험 조건에서 "설 자리 안내"를 끄면 ESP32가 GUIDE를 건너뛰므로 ①도 건너뜁니다. PNG 프레임은 [`docs/custom-frame.md`](docs/custom-frame.md).
 - 화면은 가로·세로 모두 됩니다(iPad). 세로로 두면 안내판이 카메라 아래로 가고 고르기·출력·완료 화면이 위아래로 쌓입니다.
 - REVIEW에서 손바닥이면 새 미션으로 돌아갑니다.
+- 설정의 **포즈 고르기**가 `상황 추천`(기본)이면 패드가 고른 미션을 CONFIG의 `missionMode`로 알려 주고, Mock과 ESP32는 그 번호로 미션을 냅니다([실시간 포즈 추천](#실시간-포즈-추천)). 카메라에 사람이 안 보이거나 `무작위`로 두면 위의 무작위 규칙 그대로입니다.
 - 웃음 인식이 아직 없어 무작위 미션에서 "활짝 웃기"는 빠집니다(미션 고정으로는 고를 수 있음).
 - 미션 목록과 번호, 인원수로 고르는 규칙은 [`docs/firmware-missions.md`](docs/firmware-missions.md)에 있습니다. 2인·단체 포즈의 거리 기준은 설정 화면의 "포즈 판정 여유" 하나로 함께 조정합니다.
 - "Mock: 인식 없이 자동 성공"을 켜면 카메라 없이도 흐름이 끝까지 돕니다. "Mock 리모컨 RESET"은 리모컨 초기화 버튼을 흉내 냅니다.
@@ -143,6 +146,7 @@ ESP32 펌웨어가 준비되기 전에는 **다른 안드로이드 폰의 nRF Co
 - RESULT는 값이 바뀔 때만 기록하고, "RESULT 10Hz 전부 기록"을 켜면 모두 기록합니다.
 - PHOTO_END의 `extra`에 바이트 수와 전송 시간(ms), PRINT_DONE의 `extra`에 촬영부터 출력까지 걸린 시간이 들어갑니다.
 - TIMELAPSE의 `extra`에 성공 여부·마무리 시간·파일 경로, UPLOAD의 `extra`에 성공 여부·걸린 시간·파일·바이트 수가 들어갑니다.
+- MISSION_END는 미션이 끝날 때마다 남습니다. `extra`에 성공 여부(`ok`), 걸린 시간(`ms`), 누가 골랐는지(`by` = `recommend`·`random`·`fixed`), 그때의 모습(인원·간격·머리 위 여백 등)이 들어가 무작위와 추천을 비교할 수 있습니다. RECOMMEND는 패드가 ESP32에 미션을 알릴 때 남습니다.
 - **iPad**: 파일 앱 > 나의 iPad > 포즈부스 > logs. 설정 화면의 "로그 내보내기"로 공유 시트를 열 수도 있습니다.
 - **Android**: `Android/data/com.yongho.posephotobooth/files/logs/` (USB로 꺼내거나 "로그 내보내기"로 공유).
 
@@ -157,9 +161,13 @@ ESP32 펌웨어가 준비되기 전에는 **다른 안드로이드 폰의 nRF Co
 - **타임랩스**: 첫 미션부터 출력 시작까지 인식용 카메라 프레임을 0.5초마다 한 장씩 골라 15fps MP4로 묶습니다(7.5배속, 긴 변 720px, 출력과 같은 좌우 반전). 다시 찍기는 같은 영상에 이어 담고, 출력 전에 처음 화면으로 돌아가면 버립니다. 파일은 `timelapse/posebooth_<세션>_<n>.mp4`이고 설정 화면의 "마지막 타임랩스 내보내기"로 꺼낼 수 있습니다. 구현은 iPad `TimelapseWriter.swift`(AVAssetWriter), Android `AndroidTimelapse.kt`(MediaCodec)입니다.
 - **QR**: 출력하는 동안 컬러 네컷 한 장(`strip.jpg`)과 타임랩스를 Supabase Storage에 올리고, 완료 화면에 다운로드 페이지(`docs/download/index.html`) QR을 띄웁니다. 완료 화면은 손님이 "완료"를 누를 때까지 떠 있습니다. QR 인코더는 직접 구현했습니다(`qr/QrCode.kt`). 설정 방법은 [`docs/cloud-setup.md`](docs/cloud-setup.md)에 있습니다. 설정이 비어 있으면 QR 없이 출력만 합니다.
 
+## 실시간 포즈 추천
+
+패드가 서 있는 모습(인원, 간격, 머리 위 여백, 카메라와의 거리)을 보고 컷마다 미션을 골라 ESP32에 알려 줍니다(CONFIG의 `missionMode`, 펌웨어는 그대로). 자리 잡는 동안 "지금 어울리는 포즈"가 계속 바뀌고 촬영이 시작될 때 정해집니다. 어깨동무와 만세의 조건은 COCO 사진에 이 앱의 판정 코드를 돌려 학습한 식이고, 나머지는 판정 규칙과 부스에서 쌓는 성공 기록을 씁니다. 설정 화면 **포즈 고르기**에서 `무작위`와 `상황 추천`을 바꿀 수 있고, 어느 쪽이든 미션 성공 여부가 로그(`MISSION_END`)에 남아 둘을 비교할 수 있습니다. 조건, 근거 수치, 한계는 [`docs/pose-live-recommender.md`](docs/pose-live-recommender.md)에 있습니다.
+
 ## 포즈 추천 모델 (시험 단계)
 
-미션을 무작위로 뽑는 대신 패드 안의 작은 언어 모델(LiteRT-LM + Gemma 3 270M)이 인원·간격·키 차이를 보고 고르게 하려는 작업입니다. 지금은 설정 화면의 **포즈 추천 모델 (시험)** 버튼으로 이 iPad에서 시간·메모리·포즈 인식 속도를 재는 것까지 들어 있고, 촬영 흐름은 그대로입니다. 패키지 추가와 모델 파일 넣는 방법, 결과 읽는 법은 [`docs/pose-recommender.md`](docs/pose-recommender.md)에 있습니다.
+미션을 무작위로 뽑는 대신 패드 안의 작은 언어 모델(LiteRT-LM + Gemma 3 270M)이 인원·간격·키 차이를 보고 고르게 하려는 작업입니다. 설정 화면의 **포즈 추천 모델 (시험)** 버튼으로 이 iPad에서 시간·메모리·포즈 인식 속도를 재는 것까지 들어 있습니다. 시험 결과 추천 한 번에 2.5초가 걸리고 고른 포즈가 상황과 무관해서 촬영에는 쓰지 않고, 위의 실시간 포즈 추천을 씁니다. 패키지 추가와 모델 파일 넣는 방법, 결과 읽는 법은 [`docs/pose-recommender.md`](docs/pose-recommender.md)에 있습니다.
 
 ## 2단계 이후 (자리만 있음)
 

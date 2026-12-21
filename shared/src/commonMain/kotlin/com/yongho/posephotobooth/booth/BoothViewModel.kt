@@ -17,6 +17,7 @@ import com.yongho.posephotobooth.log.CsvExperimentLogger
 import com.yongho.posephotobooth.log.LogEvent
 import com.yongho.posephotobooth.log.LogEventType
 import com.yongho.posephotobooth.model.AppSettings
+import com.yongho.posephotobooth.model.BoothConfig
 import com.yongho.posephotobooth.model.BoothState
 import com.yongho.posephotobooth.model.CapturedPhoto
 import com.yongho.posephotobooth.model.EncodeOptions
@@ -26,6 +27,7 @@ import com.yongho.posephotobooth.model.Guide
 import com.yongho.posephotobooth.model.Judgement
 import com.yongho.posephotobooth.model.Mission
 import com.yongho.posephotobooth.model.PhotoFilter
+import com.yongho.posephotobooth.model.RecommendMode
 import com.yongho.posephotobooth.model.ReviewDecision
 import com.yongho.posephotobooth.model.RgbaImage
 import com.yongho.posephotobooth.model.StripFrame
@@ -41,9 +43,14 @@ import com.yongho.posephotobooth.platform.AppStorage
 import com.yongho.posephotobooth.platform.SettingsStore
 import com.yongho.posephotobooth.recommend.LlmBench
 import com.yongho.posephotobooth.recommend.LlmBenchReport
+import com.yongho.posephotobooth.recommend.LivePick
+import com.yongho.posephotobooth.recommend.LiveRecommender
+import com.yongho.posephotobooth.recommend.MissionFit
+import com.yongho.posephotobooth.recommend.MissionStatsStore
 import com.yongho.posephotobooth.recommend.NoTextGenerator
 import com.yongho.posephotobooth.recommend.PoseContext
 import com.yongho.posephotobooth.recommend.TextGenerator
+import com.yongho.posephotobooth.recommend.toLog
 import com.yongho.posephotobooth.resources.Res
 import com.yongho.posephotobooth.vision.MissionJudge
 import com.yongho.posephotobooth.vision.PhotoCapturer
@@ -183,6 +190,14 @@ data class BoothUiState(
      * 리모컨을 쓰기 전에는 null이라 터치로만 쓰는 손님에게는 보이지 않는다.
      */
     val cursor: Int? = null,
+    /** 자리 잡는 동안 보여 주는 추천 미션. 서 있는 모습에 따라 바뀐다. 추천을 안 쓰거나 아무도 안 보이면 null. */
+    val livePick: LivePick? = null,
+    /** 지금 미션을 추천으로 골랐을 때의 이유(상황에 잘 맞아서 고른 경우만). */
+    val missionReason: String? = null,
+    /** 부스에서 쌓은 추천 기록 요약(설정 화면). */
+    val recommendStats: String = "",
+    /** 후보별 점수와 지금 모습(디버그 오버레이). */
+    val recommendDebug: String = "",
 ) {
     /** 지금 프레임 고르기 화면을 보여 줄 때다. */
     val choosingFrame: Boolean get() = state == BoothState.GUIDE && !frameConfirmed
@@ -255,7 +270,38 @@ class BoothViewModel(
     private var frameTicks = 0
     private var stripJob: Job? = null
 
+    // ---- 포즈 추천(docs/pose-live-recommender.md) ----
+    private val statsStore = MissionStatsStore(deps.storage)
+    private val recommender = LiveRecommender(statsStore.load())
+
+    /** 이번 판에 컷마다 낸 미션(컷 번호 → 미션). 추천할 때 이미 낸 미션은 뺀다. */
+    private val missionsByCut = mutableMapOf<Int, Mission>()
+
+    /** 운영자가 마지막으로 ESP32에 보낸 설정. 추천은 여기서 미션 번호만 바꿔 보낸다. */
+    private var appliedConfig: BoothConfig? = null
+
+    /** 패드가 ESP32에 알려 둔 미션(CONFIG의 missionMode). null이면 ESP32는 운영자 설정 그대로다. */
+    private var toldMission: Mission? = null
+
+    /** 지금 미션이 나왔을 때의 모습과 맞는 정도, 누가 골랐는지(recommend·random·fixed). 끝날 때 기록에 쓴다. */
+    private var missionStart: LivePick? = null
+    private var missionBy = ""
+    private var missionAt: TimeMark? = null
+
+    /** 지금 미션에서 유지 게이지가 한 번이라도 다 찼다(= ESP32가 성공으로 본다). */
+    private var missionHeld = false
+
+    /** 운영자가 리모컨으로 지금 미션을 건너뛰었다. */
+    private var missionSkipped = false
+
+    /** 이번 컷에서 미션을 이미 한 번 바꿨다. 컷마다 한 번만 바꾼다. */
+    private var missionSwapped = false
+
+    /** 3·2·1이 시작됐다. 다음 tick에서 다음 컷의 미션을 골라 ESP32에 알린다. */
+    private var pickNextCut = false
+
     init {
+        _ui.update { it.copy(recommendStats = statsSummary()) }
         log(LogEventType.SESSION_START, extra = "protocol=${Protocol.VERSION}")
         deps.vision.start(currentModes()) { _frame.value = it }
         viewModelScope.launch { _frame.collect { onFrame() } }
@@ -322,6 +368,7 @@ class BoothViewModel(
                 log(LogEventType.MISSION, extra = "mission=${cmd.missionId}")
                 enterState(BoothState.MISSION)
                 updateVisionModes()
+                onMissionStarted(mission)
             }
             is BoothCommand.Countdown -> {
                 enterState(BoothState.COUNTDOWN)
@@ -338,8 +385,19 @@ class BoothViewModel(
             }
             is BoothCommand.Distance -> _ui.update { it.copy(distanceCm = cmd.cm) }
             BoothCommand.Reset -> enterState(BoothState.IDLE)
-            is BoothCommand.ConfigAck -> _ui.update { it.copy(configAck = cmd.config == _settings.value.config) }
+            is BoothCommand.ConfigAck -> {
+                val want = _settings.value.config
+                // 추천을 쓰는 동안에는 패드가 미션 번호만 바꿔 보낸다. 그 답은 운영자 설정과 미션 번호가 달라도 된다.
+                val padPick = recommending && cmd.config.copy(missionMode = 0) == appliedConfig?.copy(missionMode = 0)
+                when {
+                    cmd.config == want -> _ui.update { it.copy(configAck = true) }
+                    padPick -> if (appliedConfig == want) _ui.update { it.copy(configAck = true) }
+                    else -> _ui.update { it.copy(configAck = false) }
+                }
+            }
             is BoothCommand.Cut -> {
+                if (cmd.index <= 1) missionsByCut.clear()
+                missionSwapped = false
                 // 첫 컷이면 새 판이다. 앞 판의 사진과 선택을 버린다.
                 _ui.update {
                     it.copy(
@@ -356,7 +414,11 @@ class BoothViewModel(
                 // 인쇄를 시작했다면 사진은 이미 다 받은 것이다.
                 _ui.update { it.copy(photoSent = true, paperProgress = cmd.percent / 100f) }
             }
-            is BoothCommand.Key -> onRemoteKey(cmd.code)
+            is BoothCommand.Key -> {
+                // 미션 중의 다음 키는 ESP32가 미션을 건너뛰고 3·2·1로 간다. 성공·실패 기록에서 뺀다.
+                if (cmd.code == Protocol.KEY_NEXT && _ui.value.state == BoothState.MISSION) missionSkipped = true
+                onRemoteKey(cmd.code)
+            }
             is BoothCommand.Unknown -> Unit
         }
     }
@@ -365,6 +427,8 @@ class BoothViewModel(
         val prev = _ui.value.state
         if (prev == next) return
         if (prev == BoothState.REVIEW && next == BoothState.MISSION) log(LogEventType.RETAKE)
+        // 미션 화면에서 3·2·1로 넘어간다 = 미션이 끝났다(성공했거나 시간이 다 됐다).
+        if (prev == BoothState.MISSION && next == BoothState.COUNTDOWN) onMissionEnded()
         val dropPhoto = next == BoothState.IDLE || next == BoothState.MISSION
         _ui.update {
             it.copy(
@@ -391,9 +455,21 @@ class BoothViewModel(
                 filterStep = if (next == BoothState.IDLE || next == BoothState.REVIEW) false else it.filterStep,
                 filter = if (next == BoothState.IDLE || next == BoothState.REVIEW) PhotoFilter.ORIGINAL else it.filter,
                 cursor = null,
+                livePick = if (next == BoothState.GUIDE) it.livePick else null,
+                missionReason = if (next == BoothState.MISSION || next == BoothState.COUNTDOWN) it.missionReason else null,
             )
         }
-        if (next == BoothState.GUIDE) frameTicks = 0
+        if (next == BoothState.GUIDE) {
+            frameTicks = 0
+            recommender.newDraw()
+        }
+        if (next == BoothState.IDLE) {
+            missionsByCut.clear()
+            missionStart = null
+            missionSwapped = false
+            pickNextCut = false
+            recommender.reset()
+        }
         printRequested = false
         guideSkip = false
         remoteGesture = null
@@ -871,6 +947,10 @@ class BoothViewModel(
             else -> if (success) 1f else 0f
         }
 
+        if (ui.state == BoothState.MISSION && progress >= 1f) missionHeld = true
+        // 추천이 고른 미션(CONFIG)을 RESULT보다 먼저 보낸다. ESP32가 이 RESULT로 촬영을 시작하더라도 고른 미션으로 내게.
+        tickRecommend(frame, ui, s)
+
         val packet = ResultPacket(
             seq = seq,
             missionId = if (judging) mission.id else 0,
@@ -934,6 +1014,9 @@ class BoothViewModel(
     fun sendConfig() {
         val link = link ?: return
         val config = _settings.value.config
+        // 운영자 설정을 그대로 보낸다. 추천이 알려 둔 미션은 지워지고, 필요하면 다음 tick에서 다시 알린다.
+        appliedConfig = config
+        toldMission = null
         _ui.update { it.copy(configAck = null) }
         viewModelScope.launch {
             link.sendConfig(config)
@@ -964,6 +1047,158 @@ class BoothViewModel(
     fun mockKey(code: Int) {
         val mock = link as? MockBoothLink ?: return
         viewModelScope.launch { mock.simulateKey(code) }
+    }
+
+    // ---- 포즈 추천(실시간) ----
+
+    /** 패드가 미션을 고르는 중인가. 운영자가 미션을 고정해 두면 그쪽이 먼저다. */
+    private val recommending: Boolean
+        get() = _settings.value.recommend == RecommendMode.LIVE && _settings.value.config.missionMode == 0
+
+    /** 이번 판에 이미 낸 미션. exceptCut의 미션은 뺀다(그 컷의 미션을 바꿀 때). */
+    private fun usedMissions(exceptCut: Int? = null): List<Mission> =
+        missionsByCut.filterKeys { it != exceptCut }.values.toList()
+
+    /**
+     * 100ms마다: 서 있는 모습을 추천기에 넣고, 화면 상태에 맞게 추천을 고쳐 ESP32에 알린다.
+     * - 자리 안내: 추천을 계속 고쳐 보여 주고 알려 둔다. ESP32가 촬영을 시작하는 순간의 추천이 첫 컷 미션이 된다.
+     * - 미션: 지금 미션을 할 수 없는 모습이 2초 이어지면 한 번만 다른 미션으로 바꾼다.
+     * - 3·2·1: 다음 컷의 미션을 골라 알려 둔다.
+     * - 그 밖(고르기, 출력, 완료, 대기): ESP32를 운영자 설정으로 되돌린다.
+     */
+    private suspend fun tickRecommend(frame: VisionFrame, ui: BoothUiState, s: AppSettings) {
+        recommender.observe(PoseContext.from(frame, s.thresholds))
+        if (!recommending) {
+            // 미션 화면에서는 되돌리지 않는다(ESP32는 설정을 받으면 미션을 다시 고른다).
+            if (ui.state != BoothState.MISSION) releaseEsp32()
+            if (ui.livePick != null || ui.recommendDebug.isNotEmpty()) _ui.update { it.copy(livePick = null, recommendDebug = "") }
+            return
+        }
+        when (ui.state) {
+            BoothState.GUIDE -> if (!ui.choosingFrame) {
+                val pick = recommender.live()
+                if (pick?.mission != ui.livePick?.mission || pick?.reason != ui.livePick?.reason) _ui.update { it.copy(livePick = pick) }
+                if (pick != null && pick.mission != toldMission) tellEsp32(pick, "live")
+            }
+            BoothState.MISSION -> {
+                val mission = ui.mission
+                // 한 번이라도 포즈가 맞았으면 하려는 중이니 바꾸지 않는다.
+                if (mission != null && !missionSwapped && !missionHeld && holdWindow.none { it }) {
+                    val used = usedMissions(exceptCut = ui.cut)
+                    if (recommender.blocked(mission, used)) {
+                        recommender.swapFor(mission, used)?.let {
+                            missionSwapped = true
+                            tellEsp32(it, "swap")
+                        }
+                    }
+                }
+            }
+            BoothState.COUNTDOWN -> if (pickNextCut) {
+                pickNextCut = false
+                // 마지막 컷 뒤에는 미션이 없다. 한 장 모드는 다시 찍을 수 있어 골라 둔다.
+                if (!ui.multiCut || ui.cut < ui.totalCuts) {
+                    recommender.newDraw()
+                    recommender.pickNow(recommender.situation(usedMissions()))?.let { tellEsp32(it, "next") }
+                }
+            }
+            BoothState.REVIEW -> if (ui.multiCut) releaseEsp32()
+            BoothState.PRINTING, BoothState.DONE, BoothState.IDLE, BoothState.ERROR -> releaseEsp32()
+            BoothState.CAPTURE -> Unit
+        }
+        if (s.debugOverlay) {
+            val debug = recommendDebug(ui)
+            if (debug != ui.recommendDebug) _ui.update { it.copy(recommendDebug = debug) }
+        } else if (ui.recommendDebug.isNotEmpty()) {
+            _ui.update { it.copy(recommendDebug = "") }
+        }
+    }
+
+    /** 고른 미션을 ESP32에 알린다. ESP32는 다음 미션을 이 번호로 내고, 미션 화면에서 받으면 바로 이 미션으로 바꾼다. */
+    private suspend fun tellEsp32(pick: LivePick, why: String) {
+        val link = link ?: return
+        val base = appliedConfig ?: return
+        if (_ui.value.linkState != LinkState.CONNECTED || sendingPhoto) return
+        toldMission = pick.mission
+        link.sendConfig(base.copy(missionMode = pick.mission.id))
+        log(LogEventType.RECOMMEND, extra = "why=$why;cut=${_ui.value.cut};${pick.toLog()}")
+    }
+
+    /** ESP32를 운영자 설정으로 되돌린다(패드가 꺼지거나 추천을 꺼도 ESP32가 스스로 미션을 고르게). */
+    private suspend fun releaseEsp32() {
+        if (toldMission == null || sendingPhoto) return
+        val link = link
+        val base = appliedConfig
+        toldMission = null
+        if (link != null && base != null && _ui.value.linkState == LinkState.CONNECTED) link.sendConfig(base)
+    }
+
+    /** 미션이 나왔다(ESP32가 MISSION을 보냈다). 누가 골랐는지와 그때의 모습을 적어 둔다. */
+    private fun onMissionStarted(mission: Mission?) {
+        missionAt = TimeSource.Monotonic.markNow()
+        missionHeld = false
+        missionSkipped = false
+        if (mission == null) {
+            missionStart = null
+            return
+        }
+        val cut = _ui.value.cut
+        missionsByCut[cut] = mission
+        val ctx = recommender.situation(usedMissions(exceptCut = cut))
+        val fit = MissionFit.of(mission, ctx)
+        val start = LivePick(mission, fit, recommender.stats.estimate(mission, fit), ctx)
+        val byPad = recommending && mission == toldMission
+        missionStart = start
+        missionBy = when {
+            _settings.value.config.missionMode != 0 -> "fixed"
+            byPad -> "recommend"
+            else -> "random"
+        }
+        _ui.update { it.copy(missionReason = if (byPad) start.reason else null) }
+    }
+
+    /**
+     * 미션이 끝났다. 성공 여부를 부스 기록에 더하고(추천이 이 기록으로 고쳐진다) 로그에 남긴다.
+     * 무작위로 고른 미션도 기록한다. 무작위와 추천의 성공률을 로그(MISSION_END의 by)로 비교할 수 있다.
+     */
+    private fun onMissionEnded() {
+        val start = missionStart ?: return
+        missionStart = null
+        val ui = _ui.value
+        val s = _settings.value
+        val ms = missionAt?.elapsedNow()?.inWholeMilliseconds ?: 0
+        // 건너뛴 미션과 "인식 없이 자동 성공" 시험은 실제로 했는지 알 수 없어 기록에 넣지 않는다.
+        val counted = !missionSkipped && !(s.mockMode && s.mockAutoPass)
+        if (counted) {
+            recommender.stats.record(start.mission, start.fit.tier, missionHeld)
+            statsStore.save(recommender.stats)
+            _ui.update { it.copy(recommendStats = statsSummary()) }
+        }
+        log(
+            LogEventType.MISSION_END,
+            extra = "cut=${ui.cut};ok=${if (missionHeld) 1 else 0};ms=$ms;by=$missionBy;counted=${if (counted) 1 else 0};" +
+                "swapped=${if (missionSwapped) 1 else 0};${start.toLog()}",
+        )
+        missionSwapped = false
+        pickNextCut = true
+    }
+
+    private fun statsSummary(): String {
+        val stats = recommender.stats
+        return if (stats.trials == 0) "아직 부스 기록이 없어요" else "부스 기록 ${stats.trials}번 (성공 ${stats.successes}번)"
+    }
+
+    /** 부스에서 쌓은 추천 기록을 지운다(연습 때 쌓인 기록을 버리고 새로 시작할 때). */
+    fun clearRecommendStats() {
+        recommender.stats.clear()
+        statsStore.save(recommender.stats)
+        _ui.update { it.copy(recommendStats = statsSummary()) }
+    }
+
+    private fun recommendDebug(ui: BoothUiState): String {
+        val ctx = recommender.situation(usedMissions(exceptCut = if (ui.state == BoothState.MISSION) ui.cut else null))
+        if (ctx.people == 0) return ""
+        val scores = recommender.scores(ctx).joinToString("  ") { "${it.mission.title.removeSuffix("!")} ${(it.score * 100).roundToInt()}" }
+        return "추천 $scores | ${ctx.toLog().replace(';', ' ')}"
     }
 
     // ---- 포즈 추천 모델 시험 ----

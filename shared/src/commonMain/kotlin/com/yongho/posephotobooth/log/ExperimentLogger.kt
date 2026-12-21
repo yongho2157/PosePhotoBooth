@@ -13,6 +13,7 @@ import kotlinx.io.writeString
 enum class LogEventType {
     SESSION_START, CONFIG, STATE, MISSION, RESULT, COUNTDOWN, CAPTURE, RETAKE,
     PHOTO_START, PHOTO_END, PRINT_DONE, TRIAL_MARK, TIMELAPSE, UPLOAD, CUT, SELECT, LLM_TEST,
+    RECOMMEND, MISSION_END,
 }
 
 /** CSV 한 줄. 열 순서는 [CsvExperimentLogger.HEADER]와 같다. */

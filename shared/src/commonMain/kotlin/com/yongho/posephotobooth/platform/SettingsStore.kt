@@ -5,6 +5,7 @@ import com.yongho.posephotobooth.model.BoothConfig
 import com.yongho.posephotobooth.model.CloudSettings
 import com.yongho.posephotobooth.model.DitherMode
 import com.yongho.posephotobooth.model.EncodeOptions
+import com.yongho.posephotobooth.model.RecommendMode
 import com.yongho.posephotobooth.model.StripFrame
 import com.yongho.posephotobooth.model.Thresholds
 import kotlinx.io.buffered
@@ -67,6 +68,7 @@ class SettingsStore(storage: AppStorage) {
             "cloud.anonKey" to s.cloud.anonKey,
             "cloud.bucket" to s.cloud.bucket,
             "cloud.pageUrl" to s.cloud.pageUrl,
+            "recommend" to s.recommend.name,
         )
 
         internal fun fromProperties(p: Map<String, String>): AppSettings {
@@ -113,6 +115,7 @@ class SettingsStore(storage: AppStorage) {
                     bucket = p["cloud.bucket"]?.takeIf { it.isNotBlank() } ?: d.cloud.bucket,
                     pageUrl = p["cloud.pageUrl"]?.takeIf { it.isNotBlank() } ?: d.cloud.pageUrl,
                 ),
+                recommend = RecommendMode.entries.firstOrNull { it.name == p["recommend"] } ?: d.recommend,
             )
         }
     }

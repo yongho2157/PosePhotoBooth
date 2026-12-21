@@ -69,6 +69,7 @@ fun DebugPanel(ui: BoothUiState, modifier: Modifier = Modifier) {
         add("judge ${if (ui.judgement.match) "MATCH" else "-"} score ${ui.judgement.score}  hold ${(ui.holdProgress * 100).roundToInt()}%")
         if (ui.judgement.detail.isNotEmpty()) add(ui.judgement.detail)
         add("guide ${ui.guide}   review ${ui.reviewDecision}")
+        if (ui.recommendDebug.isNotEmpty()) add(ui.recommendDebug)
         add("gesture ${ui.gesture?.let { "${it.category} ${(it.score * 100).roundToInt()}" } ?: "-"}   smile ${ui.smile?.let { (it * 100).roundToInt() } ?: "-"}")
         add("cmd ${ui.lastCommand}")
         ui.distanceCm?.let { add("distance ${it}cm") }

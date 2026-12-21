@@ -447,6 +447,7 @@ private fun GuideOverlay(ui: BoothUiState, settings: AppSettings, frame: VisionF
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     PeopleCheck(ui.people, 48.sp)
+                    PoseTip(ui, 30.sp)
                     BodyText("4명까지 함께 찍을 수 있어요", color = C.Muted, size = 15.sp)
                 }
             }
@@ -456,6 +457,8 @@ private fun GuideOverlay(ui: BoothUiState, settings: AppSettings, frame: VisionF
                 Display(guideText, 52.sp, color = guideColor)
                 Spacer(Modifier.height(8.dp))
                 PeopleCheck(ui.people, 64.sp)
+                Spacer(Modifier.height(8.dp))
+                PoseTip(ui, 36.sp)
                 Spacer(Modifier.weight(1f))
                 BodyText("4명까지 함께 찍을 수 있어요", color = C.Muted, size = 16.sp)
             }
@@ -488,6 +491,18 @@ private fun PeopleCheck(people: Int, size: TextUnit) {
     }
 }
 
+/**
+ * 첫 컷으로 낼 것 같은 포즈. 서 있는 모습(간격, 머리 위 여백, 카메라와의 거리)에 따라 바뀌고
+ * 촬영이 시작될 때 정해진다. 추천을 안 쓰거나 아직 아무도 안 보이면 비운다.
+ */
+@Composable
+private fun PoseTip(ui: BoothUiState, size: TextUnit) {
+    val pick = ui.livePick ?: return
+    Kicker("지금 어울리는 포즈", color = C.Muted)
+    Display(pick.mission.title, size, color = C.Accent)
+    BodyText(pick.reason ?: "움직이면 추천이 바뀌어요", color = C.Muted, size = 16.sp)
+}
+
 /** 카메라 오른쪽에 붙는 먹색 안내 판. */
 @Composable
 private fun SidePanel(modifier: Modifier = Modifier, width: Dp = 380.dp, content: @Composable ColumnScope.() -> Unit) {
@@ -514,6 +529,7 @@ private fun MissionOverlay(ui: BoothUiState, settings: AppSettings, portrait: Bo
             Kicker(missionKicker(ui, mission))
             Display(mission?.title ?: "미션을 고르는 중…", if (portrait) 64.sp else 88.sp, color = if (match) C.Good else C.Paper)
             mission?.let { BodyText(it.hint) }
+            ui.missionReason?.let { BodyText(it, color = C.Muted, size = 16.sp) }
             Spacer(Modifier.height(10.dp))
             ProgressBar(ui.holdProgress, if (match) C.Good else C.Accent, 420.dp, height = 14.dp)
             BodyText(

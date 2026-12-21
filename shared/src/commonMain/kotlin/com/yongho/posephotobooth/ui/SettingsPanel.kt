@@ -42,6 +42,7 @@ import com.yongho.posephotobooth.model.CloudSettings
 import com.yongho.posephotobooth.model.DitherMode
 import com.yongho.posephotobooth.model.Mission
 import com.yongho.posephotobooth.model.PeopleGroup
+import com.yongho.posephotobooth.model.RecommendMode
 import com.yongho.posephotobooth.model.StripFrame
 import kotlin.math.roundToInt
 
@@ -195,6 +196,23 @@ fun SettingsPanel(
             )
             Text("QR이 여는 주소: ${cloud.downloadUrl("<id>")}", style = MaterialTheme.typography.bodySmall)
             Text("마지막 업로드: ${ui.share.name}${ui.downloadUrl?.let { " · $it" } ?: ""}", style = MaterialTheme.typography.bodySmall)
+
+            Section("포즈 고르기")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                RecommendMode.entries.forEach { m ->
+                    FilterChip(selected = settings.recommend == m, onClick = { update { it.copy(recommend = m) } }, label = { Text(m.label) })
+                }
+            }
+            Text(
+                when {
+                    settings.recommend == RecommendMode.RANDOM -> "ESP32가 인원수에 맞는 포즈 중에서 무작위로 골라요."
+                    c.missionMode != 0 -> "위에서 미션을 고정해 두어서 추천을 쓰지 않아요. 미션을 무작위로 두면 추천이 골라요."
+                    else -> "패드가 서 있는 모습(간격, 머리 위 여백, 카메라와의 거리)을 보고 골라요. 자리 잡는 동안 추천이 바뀌고 촬영이 시작될 때 정해져요."
+                },
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Text("${ui.recommendStats} · 어느 쪽이든 미션 성공 여부는 기록해요 (로그 MISSION_END)", style = MaterialTheme.typography.bodySmall)
+            OutlinedButton(onClick = vm::clearRecommendStats) { Text("부스 기록 지우기") }
 
             Section("포즈 추천 모델 (시험)")
             val llmTest by vm.llmTest.collectAsState()

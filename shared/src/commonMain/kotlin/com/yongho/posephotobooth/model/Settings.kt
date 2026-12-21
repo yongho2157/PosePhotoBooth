@@ -39,6 +39,15 @@ data class BoothConfig(
     val needK: Int = 8,
 )
 
+/** 컷마다 미션을 누가 고르는가. */
+enum class RecommendMode(val label: String) {
+    /** ESP32가 인원수에 맞는 묶음에서 무작위로 고른다(처음부터 있던 방식). */
+    RANDOM("무작위"),
+
+    /** 패드가 서 있는 모습을 보고 골라 ESP32에 알려 준다(recommend/LiveRecommender). */
+    LIVE("상황 추천"),
+}
+
 enum class DitherMode(val label: String) {
     FLOYD_STEINBERG("오차 확산"),
     BAYER_8X8("순서 디더링"),
@@ -106,6 +115,8 @@ data class AppSettings(
     val thresholds: Thresholds = Thresholds(),
     val config: BoothConfig = BoothConfig(),
     val cloud: CloudSettings = CloudSettings(),
+    /** 미션 고르는 방식. 운영자가 미션을 고정(config.missionMode)해 두면 그쪽이 먼저다. */
+    val recommend: RecommendMode = RecommendMode.LIVE,
 )
 
 /**
